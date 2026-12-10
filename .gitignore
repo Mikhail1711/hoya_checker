@@ -1,0 +1,15 @@
+*
+
+!.gitignore
+!start.bat
+!config.ini
+!README.txt
+
+!src/
+!src/**
+!examples/
+!examples/**
+
+__pycache__/
+*.py[cod]
+*OLD*

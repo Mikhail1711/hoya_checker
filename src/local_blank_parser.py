@@ -1,4 +1,10 @@
-from config_loader import DUMPS_DIR, EXAMPLES_DIR, IMAGES_DIR, ensure_dirs
+from config_loader import (
+    DUMPS_DIR,
+    EXAMPLES_DIR,
+    IMAGES_DIR,
+    ensure_dirs,
+    get_blank_settings,
+)
 from difflib import SequenceMatcher
 import json
 import os
@@ -10,52 +16,32 @@ import tempfile
 import traceback
 import cv2
 import numpy as np
+from PIL import Image
 
 OUTPUT_JSON = "blank_local_data.json"
 
-
-from PIL import Image
-
-_TROCR_PROCESSOR = None
-_TROCR_MODEL = None
-
-
 _PARSEQ_MODEL = None
 
+
 def get_parseq_engine():
-  """Лениво загружает SOTA-модель PARSeq (~90 МБ) через torch.hub."""
+  """Лениво загружает лёгкую SOTA-модель PARSeq (~90 МБ) через torch.hub."""
   global _PARSEQ_MODEL
   if _PARSEQ_MODEL is None:
     import torch
     print("   -> Загрузка нейросети рукописного OCR (PARSeq ~90 МБ)...", flush=True)
-    _PARSEQ_MODEL = torch.hub.load("baudm/parseq", "parseq", pretrained=True, trust_repo=True).eval()
+    _PARSEQ_MODEL = torch.hub.load(
+        "baudm/parseq", "parseq", pretrained=True, trust_repo=True
+    ).eval()
   return _PARSEQ_MODEL
 
+
 def pil_to_parseq_tensor(pil_img):
-  """Готовит PIL.Image к формату входа PARSeq (1, 3, 32, 128) со значениями [-1, 1]."""
+  """Готовит PIL.Image к формату входа PARSeq (3, 32, 128) со значениями [-1, 1]."""
   import torch
-  from PIL import Image
   resized = pil_img.convert("RGB").resize((128, 32), Image.Resampling.BICUBIC)
   arr = np.asarray(resized, dtype=np.float32) / 255.0
-  arr = (arr - 0.5) / 0.5  # нормализация [-1, 1]
-  tensor = torch.from_numpy(arr).permute(2, 0, 1)  # (3, 32, 128)
-  return tensor
-
-
-def get_trocr_engine():
-  """Лениво загружает и кэширует в памяти модель TrOCR (резервный вариант)."""
-  global _TROCR_PROCESSOR, _TROCR_MODEL
-  if _TROCR_PROCESSOR is None or _TROCR_MODEL is None:
-    os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "1"
-    from transformers import TrOCRProcessor, VisionEncoderDecoderModel
-    import torch
-
-    model_name = "microsoft/trocr-base-handwritten"
-    print(f"   -> Загрузка нейросети рукописного OCR ({model_name})...", flush=True)
-    _TROCR_PROCESSOR = TrOCRProcessor.from_pretrained(model_name)
-    _TROCR_MODEL = VisionEncoderDecoderModel.from_pretrained(model_name)
-    _TROCR_MODEL.eval()
-  return _TROCR_PROCESSOR, _TROCR_MODEL
+  arr = (arr - 0.5) / 0.5
+  return torch.from_numpy(arr).permute(2, 0, 1)
 
 
 def is_dash_or_empty_crop(norm_gray):
@@ -63,110 +49,88 @@ def is_dash_or_empty_crop(norm_gray):
   h, w = norm_gray.shape
   if h < 8 or w < 8:
     return True
-  # Берём центральную область без краёв рамки
   center = norm_gray[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)]
   if center.size == 0:
     return True
-  _, binary = cv2.threshold(center, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+  _, binary = cv2.threshold(
+      center, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+  )
   ys, xs = np.where(binary > 0)
   if len(ys) < 12:
     return True
   ink_height = int(ys.max() - ys.min() + 1)
   ink_width = int(xs.max() - xs.min() + 1)
-  # Прочерк имеет малую высоту (< 28% высоты центра) и вытянут по горизонтали
   if ink_height < center.shape[0] * 0.28 and ink_width > ink_height * 2.2:
     return True
   return False
 
 
-def preprocess_crop_for_trocr(crop_bgr, is_line_field=False, is_rx_cell=False):
+def preprocess_crop_for_ocr(crop_bgr, is_line_field=False, is_rx_cell=False):
   """Бережно очищает фон, сохраняя тонкие штрихи синей ручки и убирая линию подчёркивания."""
   b, g, r = cv2.split(crop_bgr)
   gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
 
-  # Мягкое усиление синих чернил без разрыва тонких штрихов
   blue_diff = cv2.subtract(b, r)
   enhanced = cv2.subtract(gray, cv2.multiply(blue_diff, 0.7))
 
-  # Выравниваем фон бумаги
   bg = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=19, sigmaY=19)
   norm = cv2.divide(enhanced, bg, scale=255)
 
-  # Подрезаем 4% по краям, чтобы убрать рамки ячеек
   h, w = norm.shape
   pad_x = max(1, int(w * 0.04))
   pad_y = max(1, int(h * 0.04))
   if w > 12 and h > 12:
     norm = norm[pad_y : h - pad_y, pad_x : w - pad_x]
 
-  # Для ячеек рецепта проверяем, не стоит ли там просто прочерк «—»
   if is_rx_cell and is_dash_or_empty_crop(norm):
     return None
 
-  # Для строковых полей с нижней линией мягко осветляем нижние 13%
   if is_line_field and norm.shape[0] > 15:
     cut_y = int(norm.shape[0] * 0.87)
-    norm[cut_y:, :] = np.clip(norm[cut_y:, :].astype(np.int16) + 65, 0, 255).astype(np.uint8)
+    norm[cut_y:, :] = np.clip(
+        norm[cut_y:, :].astype(np.int16) + 65, 0, 255
+    ).astype(np.uint8)
 
-  # Повышаем контраст чернил и слегка утолщаем тонкие линии (erosion тёмных пикселей)
-  norm = np.clip((norm.astype(np.float32) - 128) * 1.35 + 128, 0, 255).astype(np.uint8)
+  norm = np.clip((norm.astype(np.float32) - 128) * 1.35 + 128, 0, 255).astype(
+      np.uint8
+  )
   kernel = np.ones((2, 2), np.uint8)
   norm = cv2.erode(norm, kernel, iterations=1)
 
-  # Добавляем белые поля вокруг текста (TrOCR намного лучше читает, когда цифры не упираются в край)
-  padded = cv2.copyMakeBorder(norm, 12, 12, 16, 16, cv2.BORDER_CONSTANT, value=255)
-  enlarged = cv2.resize(padded, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-  rgb = cv2.cvtColor(enlarged, cv2.COLOR_GRAY2RGB)
+  padded = cv2.copyMakeBorder(
+      norm, 12, 12, 16, 16, cv2.BORDER_CONSTANT, value=255
+  )
+  rgb = cv2.cvtColor(padded, cv2.COLOR_GRAY2RGB)
   return Image.fromarray(rgb)
 
 
-def run_trocr_batch(pil_images_dict):
-  """Распознает словарь {ключ: PIL.Image} через PARSeq (или TrOCR при его недоступности)."""
+def run_parseq_batch(pil_images_dict):
+  """Распознает словарь {ключ: PIL.Image} через PARSeq. При сбое возвращает None (урезанный режим)."""
   if not pil_images_dict:
     return {}
 
-  # 1. Пробуем PARSeq (лёгкий ~90 МБ и точный на цифрах и латинице)
   try:
     import torch
     parseq = get_parseq_engine()
     keys = list(pil_images_dict.keys())
-    tensors = torch.stack([pil_to_parseq_tensor(pil_images_dict[k]) for k in keys])
+    tensors = torch.stack(
+        [pil_to_parseq_tensor(pil_images_dict[k]) for k in keys]
+    )
 
     with torch.no_grad():
       logits = parseq(tensors)
       probs = logits.softmax(-1)
       preds, _ = parseq.tokenizer.decode(probs)
 
-    out = {k: txt.strip() for k, txt in zip(keys, preds)}
-    return out
+    return {k: txt.strip() for k, txt in zip(keys, preds)}
   except Exception as e:
-    print(f"   -> [Внимание] Ошибка PARSeq ({e}), переключаюсь на TrOCR...", flush=True)
-
-  # 2. Резервный вариант — TrOCR
-  try:
-    import torch
-    processor, model = get_trocr_engine()
-  except Exception as e:
-    print(f"   -> [Внимание] Не удалось загрузить TrOCR ({e}), откат на системный OCR.", flush=True)
+    print(
+        f"   -> [ВНИМАНИЕ] Нейросеть PARSeq недоступна ({e}).\n"
+        "      Переключаюсь в урезанный режим (без распознавания рукописных полей).",
+        flush=True,
+    )
     return None
 
-  keys = list(pil_images_dict.keys())
-  images = [pil_images_dict[k] for k in keys]
-  out = {}
-
-  # Обрабатываем мини-батчами по 8 картинок, чтобы не нагружать RAM офисного ПК
-  batch_size = 8
-  with torch.no_grad():
-    for i in range(0, len(images), batch_size):
-      batch_imgs = images[i : i + batch_size]
-      batch_keys = keys[i : i + batch_size]
-      pixel_values = processor(images=batch_imgs, return_tensors="pt").pixel_values
-      generated_ids = model.generate(pixel_values, max_new_tokens=32)
-      texts = processor.batch_decode(generated_ids, skip_special_tokens=True)
-      for k, txt in zip(batch_keys, texts):
-        out[k] = txt.strip()
-  return out
-#####
 
 def get_script_dir():
   return os.path.dirname(os.path.abspath(__file__))
@@ -495,8 +459,13 @@ def parse_rx_cell_text(raw_text, col_name):
         raw_variants.extend([alt_num, -alt_num])
     elif col_name in ("PD", "SH"):
       raw_variants.append(base_val / 10.0)
+    elif col_name == "AXIS":
+      # Рукописный знак градуса в конце угла (11° -> "110") отсекаем как кандидат
+      int_ax = int(abs(base_val))
+      if 100 <= int_ax <= 180 and int_ax % 10 == 0:
+        raw_variants.append(float(int_ax // 10))
 
-  # Для CYL в оптике в 99% случаев знак минус, если знак не распознался — добавляем отрицательный вариант
+  # Для CYL в оптике чаще знак минус, если знак не распознался — добавляем отрицательный вариант
   if col_name == "CYL" and sign is None:
     raw_variants.extend([-abs(v) for v in list(raw_variants) if v > 0])
 
@@ -541,7 +510,9 @@ def normalize_hoya_color_text(raw_ocr):
   """Сопоставляет сырой OCR строки ЦВЕТ со словарём покрытий и цветов HOYA."""
   if not raw_ocr:
     return ""
-  words = re.findall(r"[a-zA-Zа-яА-Я0-9/%]+", raw_ocr)
+  # Делим слова по заглавным буквам
+  spaced_ocr = re.sub(r"([a-zа-я0-9])([A-ZА-Я])", r"\1 \2", raw_ocr)
+  words = re.findall(r"[a-zA-Zа-яА-Я0-9/%]+", spaced_ocr)
   matched_terms = []
   for w in words:
     if len(w) < 3:
@@ -602,7 +573,7 @@ def extract_handwritten_zones(image_path, ocr_words, w_img, h_img, photo_prefix=
       cx2 = max(cx1 + 2, min(w_img_local, int(w_img_local * x2_r)))
       cy2 = max(cy1 + 2, min(h_img_local, int(h_img_local * y2_r)))
       raw_crop = img[cy1:cy2, cx1:cx2]
-      pil_img = preprocess_crop_for_trocr(
+      pil_img = preprocess_crop_for_ocr(
           raw_crop,
           is_line_field=(key in line_fields),
           is_rx_cell=key.startswith("rx_"),
@@ -646,13 +617,10 @@ def extract_handwritten_zones(image_path, ocr_words, w_img, h_img, photo_prefix=
     add_zone("discount_box", 0.164, 0.923, 0.350, 0.967)
     add_zone("total_box", 0.590, 0.923, 0.840, 0.969)
 
-    num_keys = {
-        k for k in crops_to_run
-        if k.startswith("rx_") or k in ("discount_box", "total_box", "frame_price")
-    }
-    ocr_batch_res = run_trocr_batch(pil_crops_to_run)
+
+    ocr_batch_res = run_parseq_batch(pil_crops_to_run)
     if ocr_batch_res is None:
-      ocr_batch_res = run_ocr_batch(crops_to_run, numeric_keys=num_keys)
+      ocr_batch_res = {}
   finally:
     for tf in temp_files:
       if os.path.exists(tf):
@@ -683,6 +651,16 @@ def extract_handwritten_zones(image_path, ocr_words, w_img, h_img, photo_prefix=
   is_color_filled = bool(raw_color_ocr) or color_ink > 0.008
 
   disc_val = fix_ocr_number(ocr_batch_res.get("discount_box", ""), max_val=30000)
+  blank_cfg = get_blank_settings()
+  fixed_discounts = blank_cfg.get("fixed_discounts", [])
+  if disc_val is not None and fixed_discounts and disc_val not in fixed_discounts:
+    # Если распознанное число по длине совпадает с фиксированной скидкой и отличается 1-2 цифрами (напр. 7800 -> 4800)
+    d_str = str(disc_val)
+    for fd in fixed_discounts:
+      fd_str = str(fd)
+      if len(d_str) == len(fd_str) and SequenceMatcher(None, d_str, fd_str).ratio() >= 0.70:
+        disc_val = fd
+        break
   tot_val = fix_ocr_number(ocr_batch_res.get("total_box", ""), max_val=250000)
 
   return {

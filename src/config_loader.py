@@ -57,3 +57,17 @@ def get_blank_regex():
   total_len = cfg.getint("BLANK", "order_number_length", fallback=8)
   rest_len = max(1, total_len - len(prefix))
   return re.compile(rf"\b({prefix}\d{{{rest_len}}})\b")
+
+
+def get_blank_settings():
+  """Возвращает настройки распознавания бланка (в т.ч. фиксированные скидки)."""
+  cfg = load_config()
+  raw_discounts = cfg.get("BLANK", "fixed_discounts", fallback="4800").strip()
+  fixed_discounts = []
+  for part in raw_discounts.split(","):
+    part = part.strip()
+    if part.isdigit():
+      fixed_discounts.append(int(part))
+  return {
+      "fixed_discounts": fixed_discounts,
+  }

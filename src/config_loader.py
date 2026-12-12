@@ -2,7 +2,6 @@ import configparser
 from pathlib import Path
 import re
 
-# Корень проекта (на уровень выше папки src)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = PROJECT_ROOT / "src"
 CONFIG_PATH = PROJECT_ROOT / "config.ini"
@@ -44,6 +43,8 @@ def get_bitrix_settings():
           "BITRIX", "scroll_step_delay_ms", fallback=1500
       ),
       "debug_port": cfg.getint("BROWSER", "debug_port", fallback=9222),
+      "chrome_path": cfg.get("BROWSER", "chrome_path", fallback="").strip(),
+      "profile_dir": cfg.get("BROWSER", "profile_dir", fallback="").strip(),
   }
 
 

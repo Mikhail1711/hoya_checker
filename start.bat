@@ -20,6 +20,9 @@ if not exist "venv\Scripts\python.exe" (
     python -m venv venv
     call venv\Scripts\activate.bat
     python -m pip install --upgrade pip -q
+    set "TORCH_URL=https://pytorch.org"
+    set "TORCH_URL=%TORCH_URL%/whl/cpu"
+    pip install torch --index-url %TORCH_URL%
     pip install -r src\requirements.txt -q
     echo Настройка завершена!
     echo.
@@ -28,33 +31,7 @@ if not exist "venv\Scripts\python.exe" (
     pip install -r src\requirements.txt -q >nul 2>&1
 )
 
-:: 4. Читаем настройки браузера из config.ini
-set "CHROME_PATH=C:\Program Files\Google\Chrome\Application\chrome.exe"
-set "PROFILE_DIR=C:\ChromeBotProfile"
-set "DEBUG_PORT=9222"
-
-if exist "config.ini" (
-    for /f "usebackq tokens=1,* delims==" %%A in ("config.ini") do (
-        if /i "%%A"=="chrome_path" set "CHROME_PATH=%%B"
-        if /i "%%A"=="profile_dir" set "PROFILE_DIR=%%B"
-        if /i "%%A"=="debug_port" set "DEBUG_PORT=%%B"
-    )
-)
-
-:: 5. Проверка и запуск Chrome с профилем бота
-netstat -ano | findstr ":%DEBUG_PORT% " >nul
-if %errorlevel% neq 0 (
-    if not exist "%PROFILE_DIR%" (
-        echo Открываю Chrome — авторизуйтесь в Битрикс24, затем закройте окно и перезапустите start.bat.
-        start "" "%CHROME_PATH%" --remote-debugging-port=%DEBUG_PORT% --user-data-dir="%PROFILE_DIR%"
-        pause
-        exit /b 0
-    )
-    start "" "%CHROME_PATH%" --headless=new --remote-debugging-port=%DEBUG_PORT% --user-data-dir="%PROFILE_DIR%"
-    timeout /t 3 /nobreak >nul
-)
-
-:: 6. Запуск главной программы из папки src
+:: 4. Запуск главной программы из папки src (Chrome запустится автоматически из Python)
 python src\main_checker.py
 echo.
 pause

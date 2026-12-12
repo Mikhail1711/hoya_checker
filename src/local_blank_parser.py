@@ -14,6 +14,160 @@ import numpy as np
 OUTPUT_JSON = "blank_local_data.json"
 
 
+from PIL import Image
+
+_TROCR_PROCESSOR = None
+_TROCR_MODEL = None
+
+
+_PARSEQ_MODEL = None
+
+def get_parseq_engine():
+  """Лениво загружает SOTA-модель PARSeq (~90 МБ) через torch.hub."""
+  global _PARSEQ_MODEL
+  if _PARSEQ_MODEL is None:
+    import torch
+    print("   -> Загрузка нейросети рукописного OCR (PARSeq ~90 МБ)...", flush=True)
+    _PARSEQ_MODEL = torch.hub.load("baudm/parseq", "parseq", pretrained=True, trust_repo=True).eval()
+  return _PARSEQ_MODEL
+
+def pil_to_parseq_tensor(pil_img):
+  """Готовит PIL.Image к формату входа PARSeq (1, 3, 32, 128) со значениями [-1, 1]."""
+  import torch
+  from PIL import Image
+  resized = pil_img.convert("RGB").resize((128, 32), Image.Resampling.BICUBIC)
+  arr = np.asarray(resized, dtype=np.float32) / 255.0
+  arr = (arr - 0.5) / 0.5  # нормализация [-1, 1]
+  tensor = torch.from_numpy(arr).permute(2, 0, 1)  # (3, 32, 128)
+  return tensor
+
+
+def get_trocr_engine():
+  """Лениво загружает и кэширует в памяти модель TrOCR (резервный вариант)."""
+  global _TROCR_PROCESSOR, _TROCR_MODEL
+  if _TROCR_PROCESSOR is None or _TROCR_MODEL is None:
+    os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "1"
+    from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+    import torch
+
+    model_name = "microsoft/trocr-base-handwritten"
+    print(f"   -> Загрузка нейросети рукописного OCR ({model_name})...", flush=True)
+    _TROCR_PROCESSOR = TrOCRProcessor.from_pretrained(model_name)
+    _TROCR_MODEL = VisionEncoderDecoderModel.from_pretrained(model_name)
+    _TROCR_MODEL.eval()
+  return _TROCR_PROCESSOR, _TROCR_MODEL
+
+
+def is_dash_or_empty_crop(norm_gray):
+  """Определяет, содержит ли ячейка только горизонтальный прочерк или пустоту."""
+  h, w = norm_gray.shape
+  if h < 8 or w < 8:
+    return True
+  # Берём центральную область без краёв рамки
+  center = norm_gray[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)]
+  if center.size == 0:
+    return True
+  _, binary = cv2.threshold(center, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+  ys, xs = np.where(binary > 0)
+  if len(ys) < 12:
+    return True
+  ink_height = int(ys.max() - ys.min() + 1)
+  ink_width = int(xs.max() - xs.min() + 1)
+  # Прочерк имеет малую высоту (< 28% высоты центра) и вытянут по горизонтали
+  if ink_height < center.shape[0] * 0.28 and ink_width > ink_height * 2.2:
+    return True
+  return False
+
+
+def preprocess_crop_for_trocr(crop_bgr, is_line_field=False, is_rx_cell=False):
+  """Бережно очищает фон, сохраняя тонкие штрихи синей ручки и убирая линию подчёркивания."""
+  b, g, r = cv2.split(crop_bgr)
+  gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+
+  # Мягкое усиление синих чернил без разрыва тонких штрихов
+  blue_diff = cv2.subtract(b, r)
+  enhanced = cv2.subtract(gray, cv2.multiply(blue_diff, 0.7))
+
+  # Выравниваем фон бумаги
+  bg = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=19, sigmaY=19)
+  norm = cv2.divide(enhanced, bg, scale=255)
+
+  # Подрезаем 4% по краям, чтобы убрать рамки ячеек
+  h, w = norm.shape
+  pad_x = max(1, int(w * 0.04))
+  pad_y = max(1, int(h * 0.04))
+  if w > 12 and h > 12:
+    norm = norm[pad_y : h - pad_y, pad_x : w - pad_x]
+
+  # Для ячеек рецепта проверяем, не стоит ли там просто прочерк «—»
+  if is_rx_cell and is_dash_or_empty_crop(norm):
+    return None
+
+  # Для строковых полей с нижней линией мягко осветляем нижние 13%
+  if is_line_field and norm.shape[0] > 15:
+    cut_y = int(norm.shape[0] * 0.87)
+    norm[cut_y:, :] = np.clip(norm[cut_y:, :].astype(np.int16) + 65, 0, 255).astype(np.uint8)
+
+  # Повышаем контраст чернил и слегка утолщаем тонкие линии (erosion тёмных пикселей)
+  norm = np.clip((norm.astype(np.float32) - 128) * 1.35 + 128, 0, 255).astype(np.uint8)
+  kernel = np.ones((2, 2), np.uint8)
+  norm = cv2.erode(norm, kernel, iterations=1)
+
+  # Добавляем белые поля вокруг текста (TrOCR намного лучше читает, когда цифры не упираются в край)
+  padded = cv2.copyMakeBorder(norm, 12, 12, 16, 16, cv2.BORDER_CONSTANT, value=255)
+  enlarged = cv2.resize(padded, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+  rgb = cv2.cvtColor(enlarged, cv2.COLOR_GRAY2RGB)
+  return Image.fromarray(rgb)
+
+
+def run_trocr_batch(pil_images_dict):
+  """Распознает словарь {ключ: PIL.Image} через PARSeq (или TrOCR при его недоступности)."""
+  if not pil_images_dict:
+    return {}
+
+  # 1. Пробуем PARSeq (лёгкий ~90 МБ и точный на цифрах и латинице)
+  try:
+    import torch
+    parseq = get_parseq_engine()
+    keys = list(pil_images_dict.keys())
+    tensors = torch.stack([pil_to_parseq_tensor(pil_images_dict[k]) for k in keys])
+
+    with torch.no_grad():
+      logits = parseq(tensors)
+      probs = logits.softmax(-1)
+      preds, _ = parseq.tokenizer.decode(probs)
+
+    out = {k: txt.strip() for k, txt in zip(keys, preds)}
+    return out
+  except Exception as e:
+    print(f"   -> [Внимание] Ошибка PARSeq ({e}), переключаюсь на TrOCR...", flush=True)
+
+  # 2. Резервный вариант — TrOCR
+  try:
+    import torch
+    processor, model = get_trocr_engine()
+  except Exception as e:
+    print(f"   -> [Внимание] Не удалось загрузить TrOCR ({e}), откат на системный OCR.", flush=True)
+    return None
+
+  keys = list(pil_images_dict.keys())
+  images = [pil_images_dict[k] for k in keys]
+  out = {}
+
+  # Обрабатываем мини-батчами по 8 картинок, чтобы не нагружать RAM офисного ПК
+  batch_size = 8
+  with torch.no_grad():
+    for i in range(0, len(images), batch_size):
+      batch_imgs = images[i : i + batch_size]
+      batch_keys = keys[i : i + batch_size]
+      pixel_values = processor(images=batch_imgs, return_tensors="pt").pixel_values
+      generated_ids = model.generate(pixel_values, max_new_tokens=32)
+      texts = processor.batch_decode(generated_ids, skip_special_tokens=True)
+      for k, txt in zip(batch_keys, texts):
+        out[k] = txt.strip()
+  return out
+#####
+
 def get_script_dir():
   return os.path.dirname(os.path.abspath(__file__))
 
@@ -301,6 +455,13 @@ def parse_rx_cell_text(raw_text, col_name):
     return {"raw": "—", "sign": None, "value": None, "candidates": []}
 
   fixed = cleaned.replace(",", ".")
+  # Для оси (AXIS) дробных значений не бывает — пробелы просто убираем ("0 85" -> "085" -> 85)
+  if col_name == "AXIS":
+    fixed = re.sub(r"\s+", "", fixed)
+  else:
+    # Для остальных полей пробел между цифрами считаем потерянной запятой ("4 25" -> "4.25")
+    fixed = re.sub(r"(\d)\s+(\d{1,2})\b", r"\1.\2", fixed)
+
   has_dot = "." in fixed
 
   sign = None
@@ -327,8 +488,17 @@ def parse_rx_cell_text(raw_text, col_name):
   if not has_dot and base_val != 0:
     if col_name in ("SPH", "CYL", "ADD"):
       raw_variants.extend([base_val / 100.0, base_val / 10.0])
+      # Если 4 цифры и вторая цифра 7/9 — это часто рукописная запятая (напр. 1925 -> 1.25, 0950 -> 0.50)
+      abs_digits = str(int(abs(base_val)))
+      if len(abs_digits) == 4 and abs_digits[1] in ("7", "9", "1"):
+        alt_num = float(f"{abs_digits[0]}.{abs_digits[2:]}")
+        raw_variants.extend([alt_num, -alt_num])
     elif col_name in ("PD", "SH"):
       raw_variants.append(base_val / 10.0)
+
+  # Для CYL в оптике в 99% случаев знак минус, если знак не распознался — добавляем отрицательный вариант
+  if col_name == "CYL" and sign is None:
+    raw_variants.extend([-abs(v) for v in list(raw_variants) if v > 0])
 
   ranges = {
       "SPH": (-25.0, 25.0),
@@ -344,7 +514,6 @@ def parse_rx_cell_text(raw_text, col_name):
   for v in raw_variants:
     if not (lo <= v <= hi):
       continue
-    # Проверяем шаг: 0.25 для SPH/CYL, 0.5 для PD/SH (ADD может быть любым, напр. 0.57)
     if col_name in ("SPH", "CYL") and abs((v * 100) % 25) > 0.01:
       continue
     if col_name in ("PD", "SH") and abs((v * 10) % 5) > 0.01:
@@ -403,18 +572,44 @@ def extract_handwritten_zones(image_path, ocr_words, w_img, h_img, photo_prefix=
   debug_dir.mkdir(parents=True, exist_ok=True)
 
   crops_to_run = {}
+  pil_crops_to_run = {}
   temp_files = []
   ink_stats = {}
+  line_fields = {"frame_name", "frame_price", "color_line"}
 
   def add_zone(key, x1_r, y1_r, x2_r, y2_r):
     p, ink = save_upscaled_crop(
         img, w_img * x1_r, h_img * y1_r, w_img * x2_r, h_img * y2_r, temp_files
     )
     if p:
-      crops_to_run[key] = p
       ink_stats[key] = ink
       prefix = f"{photo_prefix}_" if photo_prefix else ""
       shutil.copy2(p, debug_dir / f"{prefix}{key}.jpg")
+
+      # Пропускаем явно пустые ячейки рецепта/сумм (ускоряет работу в 2-3 раза)
+      if key == "discount_box":
+        min_ink = 0.025
+      elif key in line_fields:
+        min_ink = 0.008
+      else:
+        min_ink = 0.014
+      if ink < min_ink:
+        return
+
+      h_img_local, w_img_local = img.shape[:2]
+      cx1 = max(0, min(w_img_local - 1, int(w_img_local * x1_r)))
+      cy1 = max(0, min(h_img_local - 1, int(h_img_local * y1_r)))
+      cx2 = max(cx1 + 2, min(w_img_local, int(w_img_local * x2_r)))
+      cy2 = max(cy1 + 2, min(h_img_local, int(h_img_local * y2_r)))
+      raw_crop = img[cy1:cy2, cx1:cx2]
+      pil_img = preprocess_crop_for_trocr(
+          raw_crop,
+          is_line_field=(key in line_fields),
+          is_rx_cell=key.startswith("rx_"),
+      )
+      if pil_img is not None:
+        crops_to_run[key] = p
+        pil_crops_to_run[key] = pil_img
 
   try:
     # 1. Таблица рецепта (финальная точная калибровка для OD и OS)
@@ -455,11 +650,14 @@ def extract_handwritten_zones(image_path, ocr_words, w_img, h_img, photo_prefix=
         k for k in crops_to_run
         if k.startswith("rx_") or k in ("discount_box", "total_box", "frame_price")
     }
-    ocr_batch_res = run_ocr_batch(crops_to_run, numeric_keys=num_keys)
+    ocr_batch_res = run_trocr_batch(pil_crops_to_run)
+    if ocr_batch_res is None:
+      ocr_batch_res = run_ocr_batch(crops_to_run, numeric_keys=num_keys)
   finally:
     for tf in temp_files:
       if os.path.exists(tf):
         os.remove(tf)
+
 
   rx_table = {"Right": {}, "Left": {}}
   for eye in ("Right", "Left"):
@@ -1138,16 +1336,13 @@ def analyze_images_locally():
       ocr_words = run_ocr(tmp_jpg)
       _, _, all_boxes, checked_boxes = detect_checkboxes_by_scale(tmp_jpg)
       if geometrically_valid:
-        clean_pref = os.path.splitext(fname)[0]
-        handwritten = extract_handwritten_zones(tmp_jpg, ocr_words, w_img, h_img, photo_prefix=clean_pref)
         tpl_lenses, tpl_opts = detect_checked_cells_by_template(
             tmp_jpg, align_info["grid_cells"]
         )
       else:
-        handwritten = {}
         tpl_lenses, tpl_opts = [], []
     finally:
-      if os.path.exists(tmp_jpg):
+      if not geometrically_valid and os.path.exists(tmp_jpg):
         os.remove(tmp_jpg)
 
     ocr_words_sorted = sorted(ocr_words, key=lambda w: (w["y1"] // 15, w["x1"]))
@@ -1204,10 +1399,12 @@ def analyze_images_locally():
           "lines_with_x": lines_with_x,
           "checked_boxes": checked_boxes,
           "geometrically_valid": geometrically_valid,
-          "handwritten": handwritten,
+          "tmp_aligned_path": tmp_jpg if geometrically_valid else None,
           "tpl_lenses": tpl_lenses,
           "tpl_opts": tpl_opts,
       })
+    elif geometrically_valid and os.path.exists(tmp_jpg):
+      os.remove(tmp_jpg)
 
   if not candidates:
     print("\nБланк заказа среди фотографий не найден.")
@@ -1219,11 +1416,23 @@ def analyze_images_locally():
     geom_pool = [c for c in candidates if c.get("geometrically_valid")]
     pool = geom_pool if geom_pool else candidates
     best = min(pool, key=lambda c: c["index"])
-    handwritten = best.get("handwritten") or {}
     print(
         f"\n-> ВЫБРАН ЛУЧШИЙ БЛАНК: {best['fname']} (балл: {best['score']})",
         flush=True,
     )
+
+    handwritten = {}
+    if best.get("geometrically_valid") and best.get("tmp_aligned_path"):
+      clean_pref = os.path.splitext(best["fname"])[0]
+      handwritten = extract_handwritten_zones(
+          best["tmp_aligned_path"], best["ocr_words"], best["w_img"], best["h_img"], photo_prefix=clean_pref
+      )
+
+    # Удаляем все временные выровненные файлы кандидатов
+    for c in candidates:
+      p_tmp = c.get("tmp_aligned_path")
+      if p_tmp and os.path.exists(p_tmp):
+        os.remove(p_tmp)
 
     ocr_words = best["ocr_words"]
     w_img = best["w_img"]
@@ -1232,19 +1441,6 @@ def analyze_images_locally():
     lines_with_x = best["lines_with_x"]
     full_lines = [l["text"] for l in lines_with_x]
 
-  if best.get("geometrically_valid"):
-    selected_lenses = best.get("tpl_lenses", [])
-    selected_options = best.get("tpl_opts", [])
-  else:
-    delivery_y = h_img
-    for l_obj in lines_with_x:
-      if is_similar("варианты доставки", l_obj["text"], threshold=0.70):
-        delivery_y = l_obj["y1"]
-        break
-
-    selected_lenses = []
-    selected_options = []
-####
   if best.get("geometrically_valid"):
     selected_lenses = best.get("tpl_lenses", [])
     selected_options = best.get("tpl_opts", [])

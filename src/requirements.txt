@@ -2,3 +2,12 @@ playwright
 pypdf
 opencv-python-headless
 numpy
+torch
+transformers
+pillow
+sentencepiece
+protobuf
+rapidocr-onnxruntime
+timm
+pytorch-lightning
+nltk

@@ -150,10 +150,14 @@ def save_upscaled_crop(img, x1, y1, x2, y2, temp_files_list):
 
 
 def fix_ocr_number(raw_str, max_val=170000):
-  trans = str.maketrans(
-      {"О": "0", "о": "0", "O": "0", "o": "0", "З": "3", "Б": "6"}
-  )
+  trans = str.maketrans({
+      "О": "0", "о": "0", "O": "0", "o": "0",
+      "З": "3", "Б": "6", "В": "8", "S": "5",
+      "I": "1", "l": "1", "|": "1",
+  })
   fixed = raw_str.translate(trans)
+  # Склеиваем пробелы внутри чисел (напр. "15 800" -> "15800")
+  fixed = re.sub(r"(\d)\s+(\d)", r"\1\2", fixed)
   m = re.search(r"(\d[\d\s]{2,8}\d)", fixed)
   if m:
     digits_only = re.sub(r"\s+", "", m.group(1))
@@ -409,9 +413,12 @@ def extract_handwritten_zones(image_path, w_img, h_img, photo_prefix=""):
   )
 
   raw_color_ocr = re.sub(r"[\r\n]+", " ", ocr_batch_res.get("color_line", "")).strip()
+  # Если распознался только прочерк или знаки препинания (напр. "-" или ".") — поле пустое
+  if not re.search(r"[a-zA-Zа-яА-Я0-9]", raw_color_ocr):
+    raw_color_ocr = ""
   color_raw = normalize_hoya_color_text(raw_color_ocr)
   color_ink = ink_stats.get("color_line", 0.0)
-  is_color_filled = bool(raw_color_ocr) or color_ink > 0.008
+  is_color_filled = bool(raw_color_ocr) or color_ink > 0.035
 
   disc_val = fix_ocr_number(ocr_batch_res.get("discount_box", ""), max_val=30000)
   blank_cfg = get_blank_settings()

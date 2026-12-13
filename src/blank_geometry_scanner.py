@@ -397,14 +397,28 @@ def build_template_grid_map(tpl_path, w_t, h_t):
 
   grid_cells = []
   # Считаем номер строки внутри каждого блока/колонки (0 -> 1.74, 1 -> 1.67, 2 -> 1.6)
-  col_y_groups = {}
-  for b in large_boxes:
-    col_bucket = b["x"] // 50
-    col_y_groups.setdefault(col_bucket, []).append(b["y"])
-
   index_by_row_order = ["1.74", "1.67", "1.6"]
+  # 1. Предварительно определяем категорию и колонку для каждого крупного квадрата
+  enriched_large = []
+  section_y_groups = {}
 
   for box in large_boxes:
+    above_cats = [(box["cy"] - y, name) for y, name in found_cats if y < box["cy"]]
+    cat_name = min(above_cats, key=lambda item: item[0])[1] if above_cats else "Не определено"
+
+    if box["cx"] < w_t * 0.46:
+      col_name = "ЛЮКС"
+    elif box["cx"] < w_t * 0.74:
+      col_name = "ПРЕМИУМ"
+    else:
+      col_name = "БИЗНЕС"
+
+    sec_key = (cat_name, col_name)
+    section_y_groups.setdefault(sec_key, []).append(box["y"])
+    enriched_large.append((box, cat_name, col_name))
+
+  # 2. Определяем индекс (1.74 / 1.67 / 1.6) и цену внутри каждой секции (категория + колонка)
+  for box, cat_name, col_name in enriched_large:
     row_words = [
         w for w in ocr_words
         if abs(((w["y1"] + w["y2"]) / 2.0) - box["cy"]) <= box["h"] * 1.15
@@ -421,26 +435,17 @@ def build_template_grid_map(tpl_path, w_t, h_t):
       if lens_index == "1.60":
         lens_index = "1.6"
     else:
-      # Резерв по порядку строки в колонке (внутри блока из 3 строк: 1.74, 1.67, 1.6)
-      ys = sorted(col_y_groups[box["x"] // 50])
-      row_idx = ys.index(box["y"]) % 3
-      lens_index = index_by_row_order[row_idx]
+      ys = sorted(section_y_groups[(cat_name, col_name)])
+      row_idx = ys.index(box["y"])
+      if len(ys) == 2:
+        # В блоке из 2 строк (напр. Однофокальные -> БИЗНЕС) идут 1.67 и 1.6
+        lens_index = ["1.67", "1.6"][min(row_idx, 1)]
+      else:
+        lens_index = index_by_row_order[row_idx % 3]
 
     after_idx = left_str[idx_match.end() :] if idx_match else left_str
-    # Склеиваем разорванные пробелами цифры цены (напр. "64 800" -> "64800")
     after_idx_joined = re.sub(r"(\d)\s+(\d)", r"\1\2", after_idx)
     price_val = fix_ocr_number(after_idx_joined)
-
-    above_cats = [(box["cy"] - y, name) for y, name in found_cats if y < box["cy"]]
-    cat_name = min(above_cats, key=lambda item: item[0])[1] if above_cats else "Не определено"
-
-    # На эталоне 3 колонки строго делят ширину листа: ЛЮКС (<46%), ПРЕМИУМ (<74%), БИЗНЕС (>=74%)
-    if box["cx"] < w_t * 0.46:
-      col_name = "ЛЮКС"
-    elif box["cx"] < w_t * 0.74:
-      col_name = "ПРЕМИУМ"
-    else:
-      col_name = "БИЗНЕС"
 
     grid_cells.append({
         "type": "large_lens",
@@ -593,7 +598,8 @@ def align_and_validate_blank(image_path, templates):
     ratio_h = max(left_h, right_h) / max(1.0, min(left_h, right_h))
     aspect = ((top_w + bot_w) / 2.0) / max(1.0, (left_h + right_h) / 2.0)
 
-    if ratio_w > 1.45 or ratio_h > 1.45 or not (0.65 <= aspect <= 1.45):
+    tpl_aspect = w_t / max(1.0, float(h_t))
+    if ratio_w > 1.45 or ratio_h > 1.45 or not (tpl_aspect * 0.65 <= aspect <= tpl_aspect * 1.45):
       continue
 
     if best_match_info is None or inliers > best_match_info["inliers"]:
@@ -658,8 +664,8 @@ def detect_checked_cells_by_template(aligned_path, grid_cells):
     fill = cv2.countNonZero(inner_bin) / float(inner_bin.size)
     std_val = float(np.std(inner_gray))
 
-    # Галочка ручкой даёт заполнение 0.20..0.62 (свыше 0.62 — это тень или дужка оправы поверх квадрата)
-    if 0.20 <= fill <= 0.62 and std_val > 36.0:
+    # Галочка ручкой даёт заполнение 0.24..0.62 (ниже 0.24 — шум сжатия JPEG/WebP в пустом квадрате)
+    if 0.24 <= fill <= 0.62 and std_val > 38.0:
       if cell["type"] == "large_lens":
         item = dict(cell)
         item["fill_ratio"] = round(fill, 3)

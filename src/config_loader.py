@@ -9,6 +9,7 @@ CONFIG_PATH = PROJECT_ROOT / "config.ini"
 RULES_CONFIG_PATH = PROJECT_ROOT / "rules_config.json"
 
 EXAMPLES_DIR = PROJECT_ROOT / "examples"
+TABLET_EXAMPLES_DIR = EXAMPLES_DIR / "tablet"
 TEMP_DIR = PROJECT_ROOT / "temp"
 DUMPS_DIR = TEMP_DIR / "dumps"
 IMAGES_DIR = TEMP_DIR / "downloaded_images"
@@ -23,6 +24,7 @@ def ensure_dirs():
   EXAMPLES_DIR.mkdir(parents=True, exist_ok=True)
   LOGS_DIR.mkdir(parents=True, exist_ok=True)
   REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+  TABLET_EXAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_config():

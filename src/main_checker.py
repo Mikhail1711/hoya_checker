@@ -1,6 +1,7 @@
 from datetime import datetime
 import os
 import re
+import json
 import subprocess
 import sys
 import traceback
@@ -17,6 +18,7 @@ from data_structurer import parse_bitrix_xml, parse_pdf_xml
 from local_blank_parser import analyze_images_locally
 from order_validator import run_all_validations
 from pdf_parser import parse_pdf_file, resolve_pdf_path
+from tablet_markup_parser import analyze_tablet_images
 
 os.system("")
 os.environ.setdefault("ONEDNN_MAX_CPU_ISA", "AVX")
@@ -52,13 +54,13 @@ class TeeLogger:
 
     stripped = clean_msg.lstrip()
     is_tech_detail = (
-        stripped.startswith("->")
-        or stripped.startswith("[Шаг")
-        or re.match(r"^\[\d+/\d+\]", stripped)
-        or stripped.startswith("Старт локального")
-        or stripped.startswith("Загружено эталонов")
-        or stripped.startswith("Результат сохранён")
-        or stripped.startswith("Using cache found")
+      stripped.startswith("->")
+      or stripped.startswith("[Шаг")
+      or re.match(r"^\[\d+/\d+\]", stripped)
+      or stripped.startswith("Старт локального")
+      or stripped.startswith("Загружено эталонов")
+      or stripped.startswith("Результат сохранён")
+      or stripped.startswith("Using cache found")
     )
     is_important_prompt = any(
         k in clean_msg
@@ -191,12 +193,16 @@ def check_single_order(b_settings):
 
   print("\nШаг 4. Анализирую фото бланка и распознаю рукописный текст (~1-2 мин)...")
   blank_data = analyze_images_locally()
+  print("   -> Ищу и анализирую скриншоты/фото разметки планшета...", flush=True)
+  tablet_data = analyze_tablet_images()
 
   bitrix_data = parse_bitrix_xml(bitrix_xml_path)
   pdf_data = parse_pdf_xml(pdf_xml_path)
   structured = {"bitrix": bitrix_data, "pdf": pdf_data}
+  with open(DUMPS_DIR / "structured_order.json", "w", encoding="utf-8") as f:
+    json.dump(structured, f, ensure_ascii=False, indent=2)
 
-  errors, warnings, passed = run_all_validations(structured, blank_data)
+  errors, warnings, passed = run_all_validations(structured, blank_data, tablet_data)
 
   # =========================================================================
   # ВЫВОД ОТЧЁТА ПО ПРИОРИТЕТАМ
@@ -269,6 +275,26 @@ def check_single_order(b_settings):
     )
   else:
     print(f"  {YELLOW}Бумажный бланк на фотографиях не найден.{RESET}")
+
+  if tablet_data and tablet_data.get("found"):
+    best_t = tablet_data.get("best_markup") or tablet_data["markups"][0]
+    tv = best_t.get("values", {})
+    print(
+        f"\n{BOLD}{CYAN}--- 1.1. ДАННЫЕ С РАЗМЕТКИ ПЛАНШЕТА ({best_t.get('file')}) ---{RESET}"
+    )
+    print(
+        f"  Даль РЦ:  OD={tv.get('far_pd_right') or '—'} | OS={tv.get('far_pd_left') or '—'}   "
+        f"Уст. высота: OD={tv.get('far_fh_right') or '—'} | OS={tv.get('far_fh_left') or '—'}"
+    )
+    print(
+        f"  Оправа:   A={tv.get('frame_a') or '—'} | B={tv.get('frame_b') or '—'} | "
+        f"Мост={tv.get('frame_dbl') or '—'} | Тип={best_t.get('frame_type') or '—'}"
+    )
+    print(
+        f"  Посадка:  Пантоскоп={tv.get('panto_angle') if tv.get('panto_angle') is not None else '—'}° | "
+        f"Вертекс={tv.get('vertex_dist') or '—'} | Угол опр.={tv.get('wrap_angle') if tv.get('wrap_angle') is not None else '—'}°"
+    )
+
 
   print(f"\n{BOLD}{RED}--- 2. ОШИБКИ И ПРЕДУПРЕЖДЕНИЯ (ТРЕБУЮТ ВНИМАНИЯ) ---{RESET}")
   if not errors and not warnings:

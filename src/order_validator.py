@@ -3,6 +3,15 @@ import re
 from config_loader import get_rules_config
 
 
+def _detect_package_from_text(text, package_mapping):
+  t_low = f" {str(text).lower()} "
+  for item in package_mapping:
+    kws = item.get("bitrix_keywords", []) + item.get("pdf_keywords", [])
+    if any(kw.lower() in t_low for kw in kws):
+      return item
+  return None
+
+
 def _norm_code(s):
   """Нормализует артикул/текст для сравнения (убирает пробелы, скобки, приравнивает 0 и O)."""
   if not s:
@@ -46,7 +55,7 @@ def _detect_category_from_text(text, lens_mapping):
   return None
 
 
-def run_all_validations(structured_data, blank_data):
+def run_all_validations(structured_data, blank_data, tablet_data=None):
   """Выполняет все бизнес-проверки по приоритету источников:
   1) Битрикс24 (товары и поля) ↔ PDF HOYA
   2) Надёжные поля фото бланка (чекбоксы, ЦВЕТ, итоговая сумма)
@@ -189,15 +198,16 @@ def run_all_validations(structured_data, blank_data):
   # =========================================================================
   # БЛОК 4. ОПРАВА, НАРЕЗАНИЕ КАНАВКИ И ТОЛЩИНА ПО КРАЮ (БИТРИКС ↔ PDF)
   # =========================================================================
-  frame_item = next(
-      (
-          item
-          for item in b_products
-          if "оправа" in item.get("name", "").lower()
-          or item.get("price") == 0
-      ),
-      None,
-  )
+  def _is_frame_product(item):
+    n_low = item.get("name", "").lower()
+    return (
+        "оправа" in n_low
+        or "солнцезащитные очки" in n_low
+        or item.get("price") == 0
+    )
+
+  frame_item = next((item for item in b_products if _is_frame_product(item)), None)
+
   edge_rl = _find_dict_val_by_aliases(
       p_rl, p_aliases.get("edge_thickness", ["минимальная толщина по краю"]), {}
   )
@@ -414,7 +424,7 @@ def run_all_validations(structured_data, blank_data):
   lens_items = [
       p
       for p in b_products
-      if "оправа" not in p.get("name", "").lower() and p.get("price", 0) > 0
+      if not _is_frame_product(p) and p.get("price", 0) > 0
   ]
 
   if "удалить линзу" in order_kind:
@@ -632,11 +642,11 @@ def run_all_validations(structured_data, blank_data):
     b_sph_l = rx_table.get("Left", {}).get("SPH", {}).get("value")
 
     if (
-        isinstance(p_sph_r, (int, float))
-        and isinstance(p_sph_l, (int, float))
-        and isinstance(b_sph_r, (int, float))
-        and isinstance(b_sph_l, (int, float))
-        and not _nums_close(p_sph_r, p_sph_l)
+      isinstance(p_sph_r, (int, float))
+      and isinstance(p_sph_l, (int, float))
+      and isinstance(b_sph_r, (int, float))
+      and isinstance(b_sph_l, (int, float))
+      and not _nums_close(p_sph_r, p_sph_l)
     ):
       if _nums_close(b_sph_r, p_sph_l) and _nums_close(b_sph_l, p_sph_r):
         critical_errors.append(
@@ -727,5 +737,167 @@ def run_all_validations(structured_data, blank_data):
             f"Цена оправы на бланке ({b_frame_price} ₽, со скидкой"
             f" {expected_f_price} ₽) отличается от Битрикс ({bitrix_f_price} ₽)."
         )
+
+  # =========================================================================
+  # БЛОК 8. СВЕРКА С РАЗМЕТКОЙ ПЛАНШЕТА (ПЛАНШЕТ ↔ PDF HOYA ↔ БИТРИКС)
+  # =========================================================================
+  markups = (tablet_data or {}).get("markups", [])
+  is_sv_pdf = (
+      _detect_category_from_text(both_lenses_str, lens_mapping) or {}
+  ).get("category_key") == "single_vision"
+  is_lux_pkg = (
+      _detect_package_from_text(f"{bitrix_lenses_text} {both_lenses_str}", rules.get("package_mapping", [])) or {}
+  ).get("paper_tier") == "ЛЮКС"
+
+  if not markups:
+    # Для однофокальных очков «Для близи» разметка на планшете не обязательна
+    if "близи" in glasses_type and is_sv_pdf:
+      passed_checks.append(
+          "Фото разметки планшета отсутствует — допустимо для однофокальных очков «Для близи»."
+      )
+    else:
+      warnings.append(
+          "Скриншот/фото разметки с планшета не найдены среди фотографий сделки."
+      )
+  else:
+    # Оцениваем каждый найденный кадр планшета и выбираем тот, у которого меньше всего расхождений с PDF
+    best_eval = None
+    p_pd_rl = _find_dict_val_by_aliases(p_rl, p_aliases.get("pd", ["pd"]), {})
+    p_a_rl = p_rl.get("A", {})
+    p_dbl_str = str(p_gen.get("DBL", "")).replace(",", ".")
+    m_dbl = re.search(r"(\d+(?:\.\d+)?)", p_dbl_str)
+    pdf_dbl = float(m_dbl.group(1)) if m_dbl else p_dims.get("bridge_dbl")
+    pdf_a = p_dims.get("right_lens", {}).get("width") or p_a_rl.get("Right")
+    pdf_b = frame_height
+
+    p_vertex_rl = p_rl.get("Вертексное расстояние", {})
+    p_wrap_str = str(p_gen.get("Угол изгиба оправы", "")).replace(",", ".")
+    m_wrap = re.search(r"(\d+(?:\.\d+)?)", p_wrap_str)
+    pdf_wrap = float(m_wrap.group(1)) if m_wrap else None
+    pdf_panto = float(panto_angle) if re.match(r"^\d+(?:\.\d+)?$", panto_angle) else None
+
+    for mk in markups:
+      tv = mk.get("values", {})
+      m_errors = []
+      m_warnings = []
+      m_passed = []
+
+      # 8.1. РЦ (PD) Даль
+      for eye, t_key, ru in [("Right", "far_pd_right", "OD"), ("Left", "far_pd_left", "OS")]:
+        t_pd = tv.get(t_key)
+        p_pd = p_pd_rl.get(eye)
+        if isinstance(t_pd, (int, float)) and isinstance(p_pd, (int, float)):
+          if _nums_close(t_pd, p_pd, tol=0.5):
+            m_passed.append(f"РЦ ({ru}) совпадает на планшете и в PDF ({p_pd} мм).")
+          else:
+            m_errors.append(
+                f"Расхождение РЦ ({ru}): на планшете {t_pd} мм, в PDF — {p_pd} мм!"
+            )
+
+      # 8.2. Установочная высота (с учётом правила однофокальных линз и Асферической децентрации)
+      asph_checked = mk.get("aspheric_decentration_checked")
+      for eye, t_key, ru in [("Right", "far_fh_right", "OD"), ("Left", "far_fh_left", "OS")]:
+        t_fh = tv.get(t_key)
+        p_fh = fh_rl.get(eye)
+        if isinstance(t_fh, (int, float)) and isinstance(p_fh, (int, float)):
+          if is_sv_pdf and not is_lux_pkg and asph_checked is False:
+            # Без галочки «Асферическая децентрация» высота в PDF должна быть опущена (обычно на ~4.5 мм)
+            drop = t_fh - p_fh
+            if 1.5 <= drop <= 5.5:
+              m_passed.append(
+                  f"Уст. высота ({ru}) корректно опущена на {drop:.1f} мм (планшет {t_fh} -> PDF {p_fh} мм, т.к. не отмечена асф. децентрация)."
+              )
+            elif _nums_close(t_fh, p_fh, tol=0.6):
+              m_warnings.append(
+                  f"На планшете НЕ отмечена «Асферическая децентрация», но уст. высота ({ru}) в PDF ({p_fh} мм) не опущена относительно планшета ({t_fh} мм)!"
+              )
+            else:
+              m_errors.append(
+                  f"Расхождение уст. высоты ({ru}): планшет {t_fh} мм, PDF {p_fh} мм."
+              )
+          else:
+            if _nums_close(t_fh, p_fh, tol=1.0):
+              m_passed.append(f"Уст. высота ({ru}) совпадает на планшете и в PDF ({p_fh} мм).")
+            else:
+              m_errors.append(
+                  f"Расхождение уст. высоты ({ru}): на планшете {t_fh} мм, в PDF — {p_fh} мм!"
+              )
+
+      # 8.3. Размеры оправы A, B, Переносица (допуск ±2.0 мм из-за ручной обводки)
+      for dim_name, t_val, p_val in [
+          ("Ширина оправы A", tv.get("frame_a"), pdf_a),
+          ("Высота оправы B", tv.get("frame_b"), pdf_b),
+          ("Переносица (DBL)", tv.get("frame_dbl"), pdf_dbl),
+      ]:
+        if isinstance(t_val, (int, float)) and isinstance(p_val, (int, float)):
+          if _nums_close(t_val, p_val, tol=2.0):
+            m_passed.append(
+                f"{dim_name} на планшете ({t_val} мм) согласуется с PDF ({p_val} мм, допуск ±2 мм)."
+            )
+          else:
+            m_warnings.append(
+                f"{dim_name} на планшете ({t_val} мм) отличается от PDF ({p_val} мм) более чем на 2 мм — проверьте модель оправы."
+            )
+
+      # 8.4. Тип конструкции оправы на планшете (Ацетат / Металл / Без ободка)
+      t_ftype = (mk.get("frame_type") or "").lower()
+      if t_ftype:
+        if "ацетат" in t_ftype and has_groove:
+          m_warnings.append(
+              "На планшете указан тип оправы «Ацетат», но в PDF выбрано «Нарезание канавки»."
+          )
+        elif "без ободка" in t_ftype and not has_groove:
+          m_warnings.append(
+              "На планшете указан тип «Без ободка», проверьте необходимость канавки/сверления в PDF."
+          )
+        else:
+          m_passed.append(f"Тип конструкции на планшете («{mk.get('frame_type')}») не противоречит PDF.")
+
+      # 8.5. Пантоскоп, Вертекс и Угол оправы (в PDF HOYA активны только для пакета ЛЮКС)
+      if is_lux_pkg:
+        # Для однофокальных Люкс «Для близи» пантоскоп в PDF обязан быть 0 независимо от планшета
+        t_panto = tv.get("panto_angle")
+        if isinstance(t_panto, (int, float)) and not ("близи" in glasses_type and is_sv_pdf):
+          if pdf_panto is not None and not _nums_close(t_panto, pdf_panto, tol=1.0):
+            m_warnings.append(
+                f"Пантоскопический угол на планшете ({t_panto}°) отличается от PDF ({pdf_panto}°)."
+            )
+          elif pdf_panto is not None:
+            m_passed.append(f"Пантоскопический угол совпадает ({pdf_panto}°).")
+
+        t_vert = tv.get("vertex_dist")
+        p_vert = p_vertex_rl.get("Right")
+        if isinstance(t_vert, (int, float)) and isinstance(p_vert, (int, float)):
+          if not _nums_close(t_vert, p_vert, tol=1.0):
+            m_warnings.append(
+                f"Вертексное расстояние на планшете ({t_vert} мм) отличается от PDF ({p_vert} мм)."
+            )
+          else:
+            m_passed.append(f"Вертексное расстояние совпадает ({p_vert} мм).")
+
+        t_wrap = tv.get("wrap_angle")
+        if isinstance(t_wrap, (int, float)) and pdf_wrap is not None:
+          if not _nums_close(t_wrap, pdf_wrap, tol=1.0):
+            m_warnings.append(
+                f"Угол изгиба оправы на планшете ({t_wrap}°) отличается от PDF ({pdf_wrap}°)."
+            )
+          else:
+            m_passed.append(f"Угол изгиба оправы совпадает ({pdf_wrap}°).")
+
+      score_penalty = len(m_errors) * 10 + len(m_warnings) * 2 - len(m_passed)
+      if best_eval is None or score_penalty < best_eval["penalty"]:
+        best_eval = {
+            "penalty": score_penalty,
+            "markup": mk,
+            "errors": m_errors,
+            "warnings": m_warnings,
+            "passed": m_passed,
+        }
+
+    if best_eval:
+      tablet_data["best_markup"] = best_eval["markup"]
+      critical_errors.extend(best_eval["errors"])
+      warnings.extend(best_eval["warnings"])
+      passed_checks.extend(best_eval["passed"])
 
   return critical_errors, warnings, passed_checks

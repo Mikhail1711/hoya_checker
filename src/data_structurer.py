@@ -61,7 +61,8 @@ def parse_products(raw_products_str):
         "price": price_val,
     }
 
-    if "оправа" in name.lower() or price_val == 0:
+    low_n = name.lower()
+    if "оправа" in low_n or "солнцезащитные очки" in low_n or price_val == 0:
       item_data["model_short"] = shorten_frame_article(raw_article)
 
     items.append(item_data)

@@ -410,7 +410,7 @@ def build_template_grid_map(tpl_path, w_t, h_t):
         if abs(((w["y1"] + w["y2"]) / 2.0) - box["cy"]) <= box["h"] * 1.15
     ]
     left_words = [
-        w for w in row_words if -8 <= (box["x"] - w["x2"]) <= w_t * 0.26
+        w for w in row_words if -8 <= (box["x"] - w["x2"]) <= box["w"] * 4.2
     ]
     left_words.sort(key=lambda item: item["x1"])
     left_str = " ".join([w["text"] for w in left_words]).strip()

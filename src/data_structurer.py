@@ -3,7 +3,7 @@ import os
 import re
 import traceback
 import xml.etree.ElementTree as ET
-from config_loader import DUMPS_DIR, ensure_dirs, get_blank_regex
+from config_loader import DUMPS_DIR, ensure_dirs, get_blank_regex, get_rules_config
 
 BITRIX_XML = "bitrix_full_data.xml"
 PDF_XML = "pdf_parsed_data.xml"
@@ -102,26 +102,23 @@ def parse_bitrix_xml(filepath):
       fields[name] = extract_number(first_line)
       continue
 
-    if "hoya" in name.lower() or "ilog" in name.lower():
+    name_low = name.lower()
+    if "hoya" in name_low or "ilog" in name_low:
       m = re.search(blank_num_regex, raw_val)
       if m:
         hoya_field_number = m.group(1)
 
-    fields[name] = clean_spaces(raw_val)
+    # Сохраняем только полезные для проверки и логов поля сделки
+    useful_field_hints = tuple(get_rules_config().get("bitrix_useful_field_hints", []))
+    if any(h in name_low for h in useful_field_hints):
+      fields[name] = clean_spaces(raw_val)
 
   pdf_numbers_in_timeline = []
   attached_files = []
-  image_ids = []
   comments = []
 
-  junk_markers = [
-      "BX.message",
-      "BX.LazyLoad",
-      "Показать полностью",
-      "ЗаметкаЗакрепить",
-      "ЗадачаДелоСообщение",
-      "Редактировать",
-  ]
+  rules = get_rules_config()
+  junk_markers = rules.get("bitrix_junk_markers", [])
 
   for event_el in root.findall(".//Event"):
     text = event_el.text or ""
@@ -139,11 +136,7 @@ def parse_bitrix_xml(filepath):
       num = m.group(1)
       if num not in pdf_numbers_in_timeline:
         pdf_numbers_in_timeline.append(num)
-
-    for img_match in re.finditer(r"(disk-attach-image-\d+)", text):
-      img_id = img_match.group(1)
-      if img_id not in image_ids:
-        image_ids.append(img_id)
+###
 
     if "Комментарий" in text:
       comm_part = text[text.find("Комментарий") :]
@@ -161,10 +154,11 @@ def parse_bitrix_xml(filepath):
       "products": products,
       "hoya_order_number_field": hoya_field_number,
       "pdf_numbers_found_in_timeline": pdf_numbers_in_timeline,
-      "attached_files": attached_files,
-      "attached_image_ids": image_ids,
+      "attached_files": attached_files, ###
       "comments": comments,
   }
+
+
 def parse_single_val(val_str):
   v = val_str.strip()
   if v == "-" or not v:
@@ -230,7 +224,7 @@ def parse_pdf_xml(filepath):
       "Диаметр",
   }
 
-  text_rl_keys = {"Линза", "Покрытие", "Ф/х /Поляриз./Фильтр"}
+  text_rl_hints = ("линза", "покрытие", "ф/х", "поляриз", "фильтр")
 
   page1_flags = {
       "mets_selected": False,
@@ -265,7 +259,7 @@ def parse_pdf_xml(filepath):
           }
         else:
           rl_parameters[key] = {"raw": val}
-      elif key in text_rl_keys:
+      elif any(h in key.lower() for h in text_rl_hints) and "окрашивание" != key.lower():
         rl_parameters[key] = split_two_lenses(val)
       else:
         general_fields[key] = val
@@ -345,6 +339,7 @@ def parse_pdf_xml(filepath):
       "page2_schema_dimensions": schema_dimensions,
       "page2_options": page2_options,
   }
+
 
 def main():
   ensure_dirs()

@@ -1,5 +1,6 @@
-import re
 from difflib import SequenceMatcher
+import re
+from config_loader import get_rules_config
 
 
 def _norm_code(s):
@@ -25,16 +26,47 @@ def _nums_close(v1, v2, tol=0.05):
   return abs(float(v1) - float(v2)) <= tol
 
 
+def _find_dict_val_by_aliases(data_dict, aliases, default=None):
+  """Ищет значение в словаре по списку подстрок-алиасов (без учёта регистра)."""
+  if not isinstance(data_dict, dict):
+    return default
+  for k, v in data_dict.items():
+    k_low = str(k).lower()
+    if any(alias.lower() in k_low for alias in aliases):
+      return v
+  return default
+
+
+def _detect_category_from_text(text, lens_mapping):
+  t_low = f" {str(text).lower()} "
+  for item in lens_mapping:
+    kws = item.get("bitrix_keywords", []) + item.get("pdf_keywords", [])
+    if any(kw.lower() in t_low for kw in kws):
+      return item
+  return None
+
 
 def run_all_validations(structured_data, blank_data):
-  """Выполняет все бизнес-проверки по данным из PDF, Битрикс24 и фото бумажного бланка.
-
-  Возвращает списки: critical_errors (красные), warnings (жёлтые),
-  passed_checks (зелёные).
+  """Выполняет все бизнес-проверки по приоритету источников:
+  1) Битрикс24 (товары и поля) ↔ PDF HOYA
+  2) Надёжные поля фото бланка (чекбоксы, ЦВЕТ, итоговая сумма)
+  3) Рукописные поля фото бланка (рецепт, название и цена оправы).
   """
   critical_errors = []
   warnings = []
   passed_checks = []
+
+  rules = get_rules_config()
+  b_aliases = rules.get("bitrix_field_aliases", {})
+  p_aliases = rules.get("pdf_rl_aliases", {})
+  pricing = rules.get("pricing", {})
+  lens_mapping = rules.get("lens_mapping", [])
+
+  rimless_price = pricing.get("frame_rimless_price", 19200)
+  acetat_addon = pricing.get("frame_acetat_addon", 2000)
+  acetat_full_price = rimless_price + acetat_addon
+  idx174_prog_addon = pricing.get("index_174_progressive_addon", 18000)
+  idx174_other_addon = pricing.get("index_174_other_addon", 9000)
 
   bitrix = structured_data.get("bitrix", {})
   pdf = structured_data.get("pdf", {})
@@ -46,8 +78,12 @@ def run_all_validations(structured_data, blank_data):
   p_dims = pdf.get("page2_schema_dimensions", {})
   p_opts = pdf.get("page2_options", {})
 
-  # --- 1. ПРОВЕРКА НОМЕРОВ ЗАКАЗА HOYA (64xxxxxx) ---
-  b_hoya_num = bitrix.get("hoya_order_number_field")
+  # =========================================================================
+  # БЛОК 1. ИДЕНТИФИКАТОРЫ И ФАЙЛЫ ЗАКАЗА
+  # =========================================================================
+  b_hoya_num = bitrix.get("hoya_order_number_field") or _find_dict_val_by_aliases(
+      b_fields, b_aliases.get("hoya_order_num", ["hoya", "ilog"])
+  )
   p_hoya_num = pdf.get("pdf_filename_number") or p_gen.get("Номер заказа")
   timeline_nums = set(bitrix.get("pdf_numbers_found_in_timeline", []))
 
@@ -62,7 +98,7 @@ def run_all_validations(structured_data, blank_data):
     )
 
   if b_hoya_num and p_hoya_num:
-    if str(b_hoya_num) == str(p_hoya_num):
+    if str(b_hoya_num).strip() == str(p_hoya_num).strip():
       passed_checks.append(
           f"Номер заказа HOYA совпадает в Битрикс24 и PDF ({p_hoya_num})."
       )
@@ -86,7 +122,9 @@ def run_all_validations(structured_data, blank_data):
         " заполнено."
     )
 
-  # --- 2. ОБЯЗАТЕЛЬНЫЕ ОПЦИИ В PDF (METS, Обработка по контуру, Полировка) ---
+  # =========================================================================
+  # БЛОК 2. ОБЯЗАТЕЛЬНЫЕ ПРОИЗВОДСТВЕННЫЕ ОПЦИИ В PDF
+  # =========================================================================
   if p_flags.get("mets_selected"):
     passed_checks.append("В PDF выбрана обязательная опция METS.")
   else:
@@ -106,8 +144,12 @@ def run_all_validations(structured_data, blank_data):
   else:
     critical_errors.append("В PDF отсутствует обязательная опция «Полировка»!")
 
-  # --- 3. АДДИДАЦИЯ И АСИММЕТРИЯ PD / УСТАНОВОЧНОЙ ВЫСОТЫ ---
-  add_rl = p_rl.get("Аддидация", {})
+  # =========================================================================
+  # БЛОК 3. РЕЦЕПТУРНЫЕ ПАРАМЕТРЫ И СИММЕТРИЯ В PDF
+  # =========================================================================
+  add_rl = _find_dict_val_by_aliases(
+      p_rl, p_aliases.get("addition", ["аддидация"]), {}
+  )
   if add_rl.get("Right") == add_rl.get("Left"):
     passed_checks.append(
         f"Аддидация одинакова для обоих глаз ({add_rl.get('Right') or 'нет'})."
@@ -118,28 +160,35 @@ def run_all_validations(structured_data, blank_data):
         f" Левый={add_rl.get('Left')}!"
     )
 
-  for param_name in ("PD", "Установочная высота"):
-    pair = p_rl.get(param_name, {})
+  for param_label, alias_key in [
+      ("PD", "pd"),
+      ("Установочная высота", "fitting_height"),
+  ]:
+    pair = _find_dict_val_by_aliases(
+        p_rl, p_aliases.get(alias_key, [param_label.lower()]), {}
+    )
     r_val = pair.get("Right")
     l_val = pair.get("Left")
     if isinstance(r_val, (int, float)) and isinstance(l_val, (int, float)):
       diff = abs(r_val - l_val)
       if diff > 3.0:
         critical_errors.append(
-            f"Сильная асимметрия «{param_name}»: разница {diff:.1f} мм (R={r_val},"
-            f" L={l_val})."
+            f"Сильная асимметрия «{param_label}»: разница {diff:.1f} мм"
+            f" (R={r_val}, L={l_val})."
         )
       elif diff > 0:
         passed_checks.append(
-            f"Разница «{param_name}» в пределах нормы ({diff:.1f} мм: R={r_val},"
-            f" L={l_val})."
+            f"Разница «{param_label}» в пределах нормы ({diff:.1f} мм:"
+            f" R={r_val}, L={l_val})."
         )
       else:
         passed_checks.append(
-            f"«{param_name}» симметрично для обоих глаз ({r_val} мм)."
+            f"«{param_label}» симметрично для обоих глаз ({r_val} мм)."
         )
 
-  # --- 4. ТИП ОПРАВЫ ПО ЦЕНЕ В БИТРИКС И МИНИМАЛЬНАЯ ТОЛЩИНА ПО КРАЮ ---
+  # =========================================================================
+  # БЛОК 4. ОПРАВА, НАРЕЗАНИЕ КАНАВКИ И ТОЛЩИНА ПО КРАЮ (БИТРИКС ↔ PDF)
+  # =========================================================================
   frame_item = next(
       (
           item
@@ -149,10 +198,12 @@ def run_all_validations(structured_data, blank_data):
       ),
       None,
   )
-  edge_rl = p_rl.get("Минимальная толщина по краю", {})
+  edge_rl = _find_dict_val_by_aliases(
+      p_rl, p_aliases.get("edge_thickness", ["минимальная толщина по краю"]), {}
+  )
   edge_r = edge_rl.get("Right")
   edge_l = edge_rl.get("Left")
-  groove_str = str(p_opts).lower()
+  groove_str = f"{p_opts} {p_gen.get('Тип оправы', '')}".lower()
   has_groove = "нарезание канавки" in groove_str or "леска" in groove_str
 
   if frame_item:
@@ -171,24 +222,24 @@ def run_all_validations(structured_data, blank_data):
             f" {p_model}."
         )
 
-    # Логика по цене оправы: 19200 = без ацетатного канта (леска/канавка + толщина края >= 2.2)
-    if f_price == 19200:
+    # Оправа без ацетатного канта (19 200 ₽) -> обязательна леска/канавка + край >= 2.2 мм
+    if f_price == rimless_price:
       if not has_groove:
         critical_errors.append(
-            "Оправа за 19 200 ₽ (без канта), но в PDF не выбрано «Нарезание"
-            " канавки»!"
+            f"Оправа за {rimless_price} ₽ (без канта), но в PDF не выбрано"
+            " «Нарезание канавки»!"
         )
       else:
         passed_checks.append(
-            "Для оправы 19 200 ₽ (без канта) корректно выбрано нарезание"
-            " канавки."
+            f"Для оправы {rimless_price} ₽ (без канта) корректно выбрано"
+            " нарезание канавки."
         )
 
       for side, val in [("Правая", edge_r), ("Левая", edge_l)]:
         if val is None:
           critical_errors.append(
-              f"Оправа 19 200 ₽ требует мин. толщину по краю >= 2.2 мм, но для"
-              f" ({side}) она не задана!"
+              f"Оправа {rimless_price} ₽ требует мин. толщину по краю >= 2.2 мм,"
+              f" но для ({side}) она не задана!"
           )
         elif val < 2.2:
           critical_errors.append(
@@ -210,8 +261,8 @@ def run_all_validations(structured_data, blank_data):
               f"Мин. толщина по краю ({side}) строго в норме: {val} мм."
           )
 
-    # 21200+ или 2000 (по сертификату) = оправа с кантом (в фацет), толщина по краю не нужна
-    elif f_price >= 21200 or f_price == 2000:
+    # Оправа с кантом (21 200 ₽) или по сертификату (2 000 ₽) -> в фацет, без канавки
+    elif f_price >= acetat_full_price:
       if has_groove:
         critical_errors.append(
             f"Оправа за {f_price} ₽ (с кантом, в фацет), но ошибочно выбрано"
@@ -228,23 +279,45 @@ def run_all_validations(structured_data, blank_data):
             " заданы — корректно."
         )
 
+    # Любая нестандартно низкая цена (0 < f_price < 19200) -> оплата сертификатом
+    elif 0 < f_price < rimless_price:
+      passed_checks.append(
+          f"Нестандартная цена оправы в Битрикс ({f_price} ₽) — учтена"
+          " частичная/полная оплата сертификатом."
+      )
 
-  # --- 5. ТИП ОЧКОВ, УСТАНОВОЧНАЯ ВЫСОТА, ПАНТОСКОПИЧЕСКИЙ УГОЛ И ПОСАДКА В ОПРАВЕ ---
-  glasses_type = b_fields.get("Тип очков", "").lower()
-  lens_r_name = p_rl.get("Линза", {}).get("Right", "").lower()
-  lens_l_name = p_rl.get("Линза", {}).get("Left", "").lower()
+  # =========================================================================
+  # БЛОК 5. НАЗНАЧЕНИЕ ОЧКОВ, ВЫСОТА ПОСАДКИ И ПАНТОСКОПИЧЕСКИЙ УГОЛ
+  # =========================================================================
+  glasses_type_raw = _find_dict_val_by_aliases(
+      b_fields, b_aliases.get("glasses_type", ["тип очков"]), ""
+  )
+  glasses_type = str(glasses_type_raw).lower()
+
+  lens_rl = _find_dict_val_by_aliases(
+      p_rl, p_aliases.get("lens", ["линза"]), {}
+  )
+  lens_r_name = str(lens_rl.get("Right", "")).lower()
+  lens_l_name = str(lens_rl.get("Left", "")).lower()
   both_lenses_str = f"{lens_r_name} {lens_l_name}"
 
-  panto_angle = p_gen.get("Пантоскопический угол", "").replace(",", ".").strip()
-  h_r = p_rl.get("Установочная высота", {}).get("Right")
-  h_l = p_rl.get("Установочная высота", {}).get("Left")
+  panto_angle = (
+      str(p_gen.get("Пантоскопический угол", "")).replace(",", ".").strip()
+  )
+  fh_rl = _find_dict_val_by_aliases(
+      p_rl, p_aliases.get("fitting_height", ["установочная высота"]), {}
+  )
+  h_r = fh_rl.get("Right")
+  h_l = fh_rl.get("Left")
 
-  # Высота проёма оправы берём из схемы 2-й страницы (или B со 1-й страницы как запасной вариант)
-  frame_height = p_dims.get("right_lens", {}).get("height") or p_rl.get(
-      "B", {}
-  ).get("Right")
+  b_dim_rl = _find_dict_val_by_aliases(
+      p_rl, p_aliases.get("frame_height_b", ["b"]), {}
+  )
+  frame_height = p_dims.get("right_lens", {}).get("height") or b_dim_rl.get(
+      "Right"
+  )
 
-  # Детские (Myosmart)
+  # 5.1. Детские (Myosmart)
   if "детск" in glasses_type:
     if "myosmart" in both_lenses_str:
       passed_checks.append(
@@ -255,7 +328,7 @@ def run_all_validations(structured_data, blank_data):
           "В Битрикс указаны «Детские» очки, но в PDF линзы НЕ Myosmart!"
       )
 
-  # Для близи: пантоскопический угол = 0 или пусто, высота = половина высоты оправы (+/- 1 мм)
+  # 5.2. Для близи: пантоскопический угол = 0 или пусто, высота = половина оправы (+/- 1 мм)
   if "близи" in glasses_type:
     if panto_angle in ("", "0", "0.0", "-"):
       passed_checks.append(
@@ -284,28 +357,39 @@ def run_all_validations(structured_data, blank_data):
             f" середину оправы ({half_h:.1f} ± 1 мм)!"
         )
 
-  # Не для близи (для дали и др.): если высота ниже середины оправы — подозрительно
-  elif glasses_type and isinstance(frame_height, (int, float)) and isinstance(
-      h_r, (int, float)
+  # 5.3. Не для близи (для дали и др.): если высота по центру высоты оправы (+/- 1 мм)
+  elif (
+      glasses_type
+      and isinstance(frame_height, (int, float))
+      and isinstance(h_r, (int, float))
   ):
-    if h_r < (frame_height / 2.0):
+    half_h = frame_height / 2.0
+    if abs(h_r - half_h) <= 1.0:
       msg = (
-          f"Установочная высота ({h_r} мм) ниже середины оправы"
-          f" ({frame_height / 2.0:.1f} мм) для очков «{b_fields.get('Тип очков')}»."
+          f"Установочная высота ({h_r} мм) попала ровно в центр высоты оправы"
+          f" ({half_h:.1f} ± 1 мм) для очков «{glasses_type_raw}»."
       )
-      if frame_height > 40:
+      if frame_height > 40.0:
         critical_errors.append(
-            msg + f" Высота оправы > 40 мм ({frame_height} мм) — высокий риск ошибки!"
+            msg + f" Высота оправы > 40 мм ({frame_height} мм) — ошибка разметки!"
         )
       else:
         warnings.append(msg)
 
-  # Прогрессивные линзы: сверху должно оставаться не менее 10-12 мм для зоны дали
-  is_progressive_pdf = any(
-      k in both_lenses_str for k in ("hoyalux", "hoyolux", "id ", "mystyle", "balansis", "lifestyle", "progress", "amplitude")
+  # 5.4. Прогрессивные линзы: сверху должно оставаться >= 10-12 мм для зоны дали
+  prog_cat = next(
+      (c for c in lens_mapping if c.get("category_key") == "progressive"), {}
   )
-  if is_progressive_pdf and isinstance(frame_height, (int, float)) and isinstance(
-      h_r, (int, float)
+  prog_kws = prog_cat.get(
+      "pdf_keywords",
+      ["hoyalux", "hoyolux", "id ", "mystyle", "balansis", "lifestyle", "progress"],
+  )
+  is_progressive_pdf = any(k in both_lenses_str for k in prog_kws)
+
+  if (
+      is_progressive_pdf
+      and isinstance(frame_height, (int, float))
+      and isinstance(h_r, (int, float))
   ):
     top_margin = frame_height - h_r
     if top_margin < 10.0:
@@ -315,21 +399,24 @@ def run_all_validations(structured_data, blank_data):
       )
     elif top_margin < 12.0:
       warnings.append(
-          f"Прогрессивные линзы: запас сверху {top_margin:.1f} мм (желательно не"
-          " менее 12 мм)."
+          f"Прогрессивные линзы: запас сверху {top_margin:.1f} мм (желательно"
+          " не менее 12 мм)."
       )
     else:
       passed_checks.append(
           f"Прогрессивные линзы: запас сверху достаточный ({top_margin:.1f} мм)."
       )
 
-  # --- 6. ПАРНОСТЬ ЛИНЗ И ВИД ЗАКАЗА (Удалить линзу - для RX) ---
-  order_kind = p_gen.get("Вид заказа", "").lower()
+  # =========================================================================
+  # БЛОК 6. СОСТАВ ЗАКАЗА В БИТРИКС24 И СООТВЕТСТВИЕ ТОВАРОВ PDF
+  # =========================================================================
+  order_kind = str(p_gen.get("Вид заказа", "")).lower()
   lens_items = [
       p
       for p in b_products
       if "оправа" not in p.get("name", "").lower() and p.get("price", 0) > 0
   ]
+
   if "удалить линзу" in order_kind:
     warnings.append(
         f"В PDF указан особый вид заказа: «{p_gen.get('Вид заказа')}» (проверьте"
@@ -337,135 +424,131 @@ def run_all_validations(structured_data, blank_data):
     )
   elif len(lens_items) not in (0, 2):
     warnings.append(
-        f"В Битрикс количество позиций линз не равно 2 (найдено: {len(lens_items)})."
+        f"В Битрикс количество позиций линз не равно 2 (найдено:"
+        f" {len(lens_items)}) при виде заказа «{p_gen.get('Вид заказа') or 'Нормальный'}»."
     )
 
-  # --- 7. СВЕРКА С ФОТО БУМАЖНОГО БЛАНКА (РЕЦЕПТ, ОПРАВА, ЦВЕТ, СУММЫ) ---
+  bitrix_lenses_text = " ".join([p.get("name", "") for p in lens_items])
+  if lens_items and both_lenses_str.strip():
+    b_cat = _detect_category_from_text(bitrix_lenses_text, lens_mapping)
+    p_cat = _detect_category_from_text(both_lenses_str, lens_mapping)
+    if b_cat and p_cat:
+      if b_cat["category_key"] == p_cat["category_key"]:
+        passed_checks.append(
+            f"Тип линз совпадает в Битрикс24 и PDF ({p_cat['paper_name']})."
+        )
+      else:
+        critical_errors.append(
+            f"Несовпадение типа линз: в Битрикс24 «{b_cat['paper_name']}», а в"
+            f" PDF — «{p_cat['paper_name']}»!"
+        )
+
+  b_idx_m = re.search(r"\b(1[.,]74|1[.,]67|1[.,]60?)\b", bitrix_lenses_text)
+  p_idx_m = re.search(r"\b(1[.,]74|1[.,]67|1[.,]60?)\b", both_lenses_str)
+  if b_idx_m and p_idx_m:
+    b_idx = b_idx_m.group(1).replace(",", ".").replace("1.60", "1.6")
+    p_idx = p_idx_m.group(1).replace(",", ".").replace("1.60", "1.6")
+    if b_idx == p_idx:
+      passed_checks.append(
+          f"Индекс линзы совпадает в Битрикс24 и PDF ({p_idx})."
+      )
+    else:
+      critical_errors.append(
+          f"Несовпадение индекса линзы: в Битрикс24 указан {b_idx}, а в PDF"
+          f" — {p_idx}!"
+      )
+  # =========================================================================
+  # БЛОК 7. СВЕРКА С ФОТО БУМАЖНОГО БЛАНКА (ФОТО ↔ PDF ↔ БИТРИКС)
+  # =========================================================================
   if not blank_data or not blank_data.get("is_order_blank"):
     warnings.append(
         "Бумажный бланк заказа среди фотографий в Битрикс не распознан."
     )
   else:
-    # 7.1. Сверка таблицы рецепта (OD / OS: SPH, CYL, AXIS, ADD, PD, SH)
-    rx_table = blank_data.get("rx_table", {})
-    rx_map = [
-        ("SPH", "Сфера", 0.05),
-        ("CYL", "Цилиндр", 0.05),
-        ("AXIS", "Ось", 2.0),
-        ("ADD", "Аддидация", 0.05),
-        ("PD", "PD", 1.0),
-        ("SH", "Установочная высота", 1.0),
-    ]
+    # 7.1. Надёжные поля фото: чекбокс линзы (категория, пакет, индекс) и цена конструктор
+    b_lenses = blank_data.get("selected_lenses", [])
+    b_opts = blank_data.get("selected_options", [])
+    opts_price_sum = sum(
+        o.get("price_ocr") for o in b_opts if isinstance(o.get("price_ocr"), int)
+    )
 
-    # Проверка, не перепутаны ли правый (OD) и левый (OS) глаза по Сфере/Цилиндру
-    p_sph_r = p_rl.get("Сфера", {}).get("Right")
-    p_sph_l = p_rl.get("Сфера", {}).get("Left")
-    b_sph_r = rx_table.get("Right", {}).get("SPH", {}).get("value")
-    b_sph_l = rx_table.get("Left", {}).get("SPH", {}).get("value")
+    if b_lenses:
+      paper_lens = b_lenses[0]
+      paper_cat = paper_lens.get("category", "")
+      paper_idx = paper_lens.get("index")
+      paper_lens_price = paper_lens.get("price_ocr")
 
-    if (
-        isinstance(p_sph_r, (int, float))
-        and isinstance(p_sph_l, (int, float))
-        and isinstance(b_sph_r, (int, float))
-        and isinstance(b_sph_l, (int, float))
-        and not _nums_close(p_sph_r, p_sph_l)
-    ):
-      if _nums_close(b_sph_r, p_sph_l) and _nums_close(b_sph_l, p_sph_r):
-        critical_errors.append(
-            f"ПЕРЕПУТАНЫ ГЛАЗА (OD ↔ OS): на бланке OD={b_sph_r}, OS={b_sph_l},"
-            f" а в PDF Правая={p_sph_r}, Левая={p_sph_l}!"
-        )
-
-    rx_diffs = []
-    for col_code, pdf_key, tol in rx_map:
-      for eye, eye_ru in [("Right", "OD/Прав"), ("Left", "OS/Лев")]:
-        cell = rx_table.get(eye, {}).get(col_code, {})
-        b_val = cell.get("value")
-        b_sign = cell.get("sign")
-        p_val = p_rl.get(pdf_key, {}).get(eye)
-        p_sign = _get_pdf_sign(p_val)
-
-        # Критическая проверка: перепутан знак (+ вместо - или наоборот)
-        if col_code in ("SPH", "CYL") and b_sign and p_sign and b_sign != p_sign:
-          critical_errors.append(
-              f"ОШИБКА ЗНАКА ({eye_ru}, {pdf_key}): на бумажном бланке знак"
-              f" «{b_sign}» (OCR: {cell.get('raw')}), а в PDF — {p_val}!"
+      if paper_idx:
+        if paper_idx in both_lenses_str.replace("1.60", "1.6"):
+          passed_checks.append(
+              f"Индекс линзы ({paper_idx}) совпадает на бумажном бланке и в PDF."
           )
-        # Проверка расхождения распознанного числа
-        elif isinstance(b_val, (int, float)) and isinstance(p_val, (int, float)):
-          cands = cell.get("candidates") or [b_val]
-          if not any(_nums_close(cv, p_val, tol=tol) for cv in cands):
-            rx_diffs.append(
-                f"{eye_ru} {pdf_key}: бланк={b_val} (сырой OCR: «{cell.get('raw')}»)"
-                f" ≠ PDF={p_val}"
-            )
+        else:
+          critical_errors.append(
+              f"Расхождение индекса линзы: на бумажном бланке отмечен"
+              f" {paper_idx}, а в PDF — «{lens_rl.get('Right')}»!"
+          )
 
-    if rx_diffs:
-      formatted_diffs = "\n      • ".join(rx_diffs)
-      warnings.append(
-          "Возможные расхождения в рецепте (проверьте по фото бланка):\n"
-          f"      • {formatted_diffs}"
-      )
-    elif rx_table.get("Right") or rx_table.get("Left"):
-      passed_checks.append(
-          "Распознанные значения и знаки таблицы рецепта на бланке не"
-          " противоречат PDF."
-      )
+      if paper_cat and paper_cat != "Не определено":
+        p_cat = _detect_category_from_text(both_lenses_str, lens_mapping)
+        if p_cat and p_cat.get("paper_name") == paper_cat:
+          passed_checks.append(
+              f"Категория линз на фото бланка («{paper_cat}») совпадает с PDF."
+          )
+        elif p_cat:
+          critical_errors.append(
+              f"На фото бланка отмечены «{paper_cat}», а в PDF заказаны"
+              f" «{p_cat.get('paper_name')}»!"
+          )
 
-    # 7.2. Сверка оправы (наименование/артикул и цена со скидкой)
-    b_frame_name = blank_data.get("frame_name_ocr")
-    b_frame_price = blank_data.get("frame_price_ocr")
-    b_discount = blank_data.get("discount_ocr") or 0
+      bitrix_lenses_sum = sum(p.get("price", 0) for p in lens_items)
+      if paper_lens_price and bitrix_lenses_sum > 0:
+        idx_addon = 0
+        if paper_idx == "1.74":
+          idx_addon = (
+              idx174_prog_addon
+              if "прогрессив" in paper_cat.lower()
+              else idx174_other_addon
+          )
 
-    if frame_item and b_frame_name:
-      norm_blank_frame = _norm_code(b_frame_name)
-      norm_bitrix_art = _norm_code(frame_item.get("article", ""))
-      norm_pdf_model = _norm_code(p_gen.get("Модель", ""))
+        expected_base = paper_lens_price + opts_price_sum
+        expected_with_idx = expected_base + idx_addon
+        if "удалить линзу" in order_kind:
+          expected_base //= 2
+          expected_with_idx //= 2
 
-      art_ok = bool(norm_bitrix_art and norm_bitrix_art in norm_blank_frame)
-      mod_ok = bool(norm_pdf_model and norm_pdf_model in norm_blank_frame)
-      if art_ok or mod_ok:
-        passed_checks.append(
-            f"Артикул/модель оправы с бумажного бланка («{b_frame_name}»)"
-            " подтверждён."
-        )
-      else:
-        warnings.append(
-            f"На бумажном бланке указана оправа «{b_frame_name}» — сверьте с"
-            f" Битрикс ({frame_item.get('article')}) и PDF ({p_gen.get('Модель')})."
-        )
+        if bitrix_lenses_sum in (
+            paper_lens_price,
+            expected_base,
+            expected_with_idx,
+        ):
+          passed_checks.append(
+              f"Стоимость пары линз с опциями сходится: на бланке"
+              f" {paper_lens_price} + опции {opts_price_sum} ₽, в Битрикс"
+              f" {bitrix_lenses_sum} ₽."
+          )
+        else:
+          warnings.append(
+              f"Цена линз на бланке ({paper_lens_price} + опции"
+              f" {opts_price_sum} = {expected_base} ₽) отличается от суммы линз"
+              f" в Битрикс ({bitrix_lenses_sum} ₽)."
+          )
 
-    if frame_item and isinstance(b_frame_price, int):
-      bitrix_f_price = frame_item.get("price", 0)
-      expected_f_price = max(0, b_frame_price - b_discount)
-      if bitrix_f_price == 0:
-        passed_checks.append(
-            "В Битрикс оправа за 0 ₽ (своя оправа клиента)."
-        )
-      elif bitrix_f_price in (b_frame_price, expected_f_price):
-        passed_checks.append(
-            f"Стоимость оправы сходится: на бланке {b_frame_price} ₽ (минус"
-            f" скидка {b_discount} ₽ = {expected_f_price} ₽), в Битрикс"
-            f" {bitrix_f_price} ₽."
-        )
-      else:
-        warnings.append(
-            f"Цена оправы на бланке ({b_frame_price} ₽, со скидкой"
-            f" {expected_f_price} ₽) отличается от Битрикс ({bitrix_f_price} ₽ —"
-            " возможно, оплата сертификатом)."
-        )
-
-    # 7.3. Сверка поля ЦВЕТ и дополнительных опций (фотохром / окрашивание)
+    # 7.2. Поле ЦВЕТ и покрытия / фотохром
     color_filled = blank_data.get("color_line_filled", False)
-    color_ocr = blank_data.get("color_line_ocr") or ""
-    pdf_filter_str = str(p_rl.get("Ф/х /Поляриз./Фильтр", {})).lower()
-    pdf_coating_str = str(p_rl.get("Покрытие", {})).lower()
-    pdf_all_opts = f"{pdf_filter_str} {pdf_coating_str} {str(p_opts).lower()}"
+    color_ocr = blank_data.get("color_value_ocr") or ""
+    pdf_filter_dict = _find_dict_val_by_aliases(
+        p_rl, p_aliases.get("filter_color", ["ф/х", "поляриз", "фильтр"]), {}
+    )
+    pdf_coating_dict = _find_dict_val_by_aliases(
+        p_rl, p_aliases.get("coating", ["покрытие"]), {}
+    )
+    pdf_all_opts = f"{pdf_filter_dict} {pdf_coating_dict} {p_opts}".lower()
 
     if color_filled:
       has_pdf_filter = any(
-          v and v != "-"
-          for v in p_rl.get("Ф/х /Поляриз./Фильтр", {}).values()
+          v and str(v).strip() not in ("", "-", "No color")
+          for v in pdf_filter_dict.values()
       )
       if not has_pdf_filter and not color_ocr:
         warnings.append(
@@ -473,11 +556,10 @@ def run_all_validations(structured_data, blank_data):
             " «Ф/х /Поляриз./Фильтр» пустое!"
         )
       elif color_ocr:
-        # Проверяем, пересекаются ли слова из рукописного поля ЦВЕТ с опциями PDF
         tokens = [
             t.lower()
             for t in re.findall(r"[a-zA-Zа-яА-Я0-9]{3,}", color_ocr)
-            if t.lower() not in ("sun", "pro", "цвет")
+            if t.lower() not in ("sun", "pro", "цвет", "сырой", "ocr")
         ]
         matched_any = any(
             tok in pdf_all_opts
@@ -498,46 +580,11 @@ def run_all_validations(structured_data, blank_data):
               " соответствие покрытию/фотохрому в PDF."
           )
 
-    # 7.4. Индекс линзы, стоимость линз + опций и итоговая сумма к оплате
-    b_lenses = blank_data.get("selected_lenses", [])
-    b_opts = blank_data.get("selected_options", [])
-    opts_price_sum = sum(
-        o.get("price_ocr") for o in b_opts if isinstance(o.get("price_ocr"), int)
-    )
-
-    if b_lenses:
-      paper_idx = b_lenses[0].get("index")
-      if paper_idx and paper_idx in both_lenses_str:
-        passed_checks.append(
-            f"Индекс линзы ({paper_idx}) совпадает на бумажном бланке и в PDF."
-        )
-      elif paper_idx:
-        critical_errors.append(
-            f"Расхождение индекса линзы: на бумажном бланке отмечен {paper_idx},"
-            f" а в PDF — «{p_rl.get('Линза', {}).get('Right')}»!"
-        )
-
-      paper_lens_price = b_lenses[0].get("price_ocr")
-      bitrix_lenses_sum = sum(p.get("price", 0) for p in lens_items)
-      if paper_lens_price and bitrix_lenses_sum > 0:
-        expected_lenses_total = paper_lens_price + opts_price_sum
-        if "удалить линзу" in order_kind:
-          expected_lenses_total = expected_lenses_total // 2
-
-        if bitrix_lenses_sum in (paper_lens_price, expected_lenses_total):
-          passed_checks.append(
-              f"Стоимость линз с опциями сходится: на бланке {paper_lens_price}"
-              f" + {opts_price_sum} ₽, в Битрикс {bitrix_lenses_sum} ₽."
-          )
-        else:
-          warnings.append(
-              f"Цена линз на бланке ({paper_lens_price} + опции"
-              f" {opts_price_sum} = {expected_lenses_total} ₽) отличается от"
-              f" суммы линз в Битрикс ({bitrix_lenses_sum} ₽)."
-          )
-
+    # 7.3. Итоговая сумма к оплате (фото ↔ Битрикс24)
     paper_total = blank_data.get("total_to_pay_ocr")
-    bitrix_total = b_fields.get("Сумма и валюта")
+    bitrix_total = _find_dict_val_by_aliases(
+        b_fields, b_aliases.get("total_amount", ["сумма и валюта"])
+    )
     if isinstance(paper_total, int) and isinstance(bitrix_total, int):
       if paper_total == bitrix_total:
         passed_checks.append(
@@ -549,7 +596,7 @@ def run_all_validations(structured_data, blank_data):
             f" ({bitrix_total} ₽) — перепроверьте рукописную сумму."
         )
 
-    # 7.5. Сводная математика заказа (линзы + опции + оправа из Битрикс = итого)
+    # 7.4. Сводная математика сделки в Битрикс24
     bitrix_lenses_sum = sum(p.get("price", 0) for p in lens_items)
     if frame_item and isinstance(bitrix_total, int):
       b_frame_final = frame_item.get("price", 0)
@@ -562,9 +609,123 @@ def run_all_validations(structured_data, blank_data):
         )
       elif bitrix_lenses_sum > 0:
         passed_checks.append(
-            f"Сумма товаров в Битрикс сходится со сделкой: {bitrix_lenses_sum} ₽"
-            f" (линзы) + {b_frame_final} ₽ (оправа) = {bitrix_total} ₽."
+            f"Сумма товаров в Битрикс сходится со сделкой: {bitrix_lenses_sum}"
+            f" ₽ (линзы) + {b_frame_final} ₽ (оправа) = {bitrix_total} ₽."
         )
 
+    # 7.5. Рукописные поля с возможными погрешностями OCR (рецепт, название и цена оправы)
+    rx_table = blank_data.get("rx_table", {})
+    rx_map = [
+        ("SPH", "sphere", "Сфера", 0.05),
+        ("CYL", "cylinder", "Цилиндр", 0.05),
+        ("AXIS", "axis", "Ось", 2.0),
+        ("ADD", "addition", "Аддидация", 0.05),
+        ("PD", "pd", "PD", 1.0),
+    ]
+
+    p_sph_rl = _find_dict_val_by_aliases(
+        p_rl, p_aliases.get("sphere", ["сфера"]), {}
+    )
+    p_sph_r = p_sph_rl.get("Right")
+    p_sph_l = p_sph_rl.get("Left")
+    b_sph_r = rx_table.get("Right", {}).get("SPH", {}).get("value")
+    b_sph_l = rx_table.get("Left", {}).get("SPH", {}).get("value")
+
+    if (
+        isinstance(p_sph_r, (int, float))
+        and isinstance(p_sph_l, (int, float))
+        and isinstance(b_sph_r, (int, float))
+        and isinstance(b_sph_l, (int, float))
+        and not _nums_close(p_sph_r, p_sph_l)
+    ):
+      if _nums_close(b_sph_r, p_sph_l) and _nums_close(b_sph_l, p_sph_r):
+        critical_errors.append(
+            f"ПЕРЕПУТАНЫ ГЛАЗА (OD ↔ OS): на бланке OD={b_sph_r}, OS={b_sph_l},"
+            f" а в PDF Правая={p_sph_r}, Левая={p_sph_l}!"
+        )
+
+    rx_diffs = []
+    for col_code, alias_key, ru_label, tol in rx_map:
+      param_pair = _find_dict_val_by_aliases(
+          p_rl, p_aliases.get(alias_key, [ru_label.lower()]), {}
+      )
+      for eye, eye_ru in [("Right", "OD/Прав"), ("Left", "OS/Лев")]:
+        cell = rx_table.get(eye, {}).get(col_code, {})
+        b_val = cell.get("value")
+        b_sign = cell.get("sign")
+        p_val = param_pair.get(eye)
+        p_sign = _get_pdf_sign(p_val)
+
+        if col_code in ("SPH", "CYL") and b_sign and p_sign and b_sign != p_sign:
+          critical_errors.append(
+              f"ОШИБКА ЗНАКА ({eye_ru}, {ru_label}): на бумажном бланке знак"
+              f" «{b_sign}» (OCR: {cell.get('raw')}), а в PDF — {p_val}!"
+          )
+        elif isinstance(b_val, (int, float)) and isinstance(p_val, (int, float)):
+          cands = cell.get("candidates") or [b_val]
+          if not any(_nums_close(cv, p_val, tol=tol) for cv in cands):
+            rx_diffs.append(
+                f"{eye_ru} {ru_label}: бланк={b_val} (сырой OCR:"
+                f" «{cell.get('raw')}») ≠ PDF={p_val}"
+            )
+
+    if rx_diffs:
+      formatted_diffs = "\n      • ".join(rx_diffs)
+      warnings.append(
+          "Возможные расхождения в рукописном рецепте (проверьте по фото):\n"
+          f"      • {formatted_diffs}"
+      )
+    elif rx_table.get("Right") or rx_table.get("Left"):
+      passed_checks.append(
+          "Распознанные значения и знаки таблицы рецепта на бланке не"
+          " противоречат PDF."
+      )
+
+    b_frame_name = blank_data.get("frame_name_ocr")
+    b_frame_price = blank_data.get("frame_price_ocr")
+    b_discount = blank_data.get("discount_ocr") or 0
+
+    if frame_item and b_frame_name:
+      norm_blank_frame = _norm_code(b_frame_name)
+      norm_bitrix_art = _norm_code(frame_item.get("article", ""))
+      norm_pdf_model = _norm_code(p_gen.get("Модель", ""))
+
+      art_ok = bool(norm_bitrix_art and norm_bitrix_art in norm_blank_frame)
+      mod_ok = bool(norm_pdf_model and norm_pdf_model in norm_blank_frame)
+      if art_ok or mod_ok:
+        passed_checks.append(
+            f"Артикул/модель оправы с бумажного бланка («{b_frame_name}»)"
+            " подтверждён."
+        )
+      else:
+        warnings.append(
+            f"На бумажном бланке указана оправа «{b_frame_name}» — сверьте с"
+            f" Битрикс ({frame_item.get('article')}) и PDF"
+            f" ({p_gen.get('Модель')})."
+        )
+
+    if frame_item and isinstance(b_frame_price, int):
+      bitrix_f_price = frame_item.get("price", 0)
+      expected_f_price = max(0, b_frame_price - b_discount)
+      if bitrix_f_price == 0:
+        passed_checks.append(
+            "В Битрикс оправа за 0 ₽ (своя оправа клиента)."
+        )
+      elif bitrix_f_price in (b_frame_price, expected_f_price):
+        passed_checks.append(
+            f"Стоимость оправы сходится: на бланке {b_frame_price} ₽ (минус"
+            f" скидка {b_discount} ₽ = {expected_f_price} ₽), в Битрикс"
+            f" {bitrix_f_price} ₽."
+        )
+      elif 0 < bitrix_f_price < expected_f_price:
+        passed_checks.append(
+            f"Цена оправы в Битрикс ({bitrix_f_price} ₽) ниже цены на бланке"
+            f" ({expected_f_price} ₽) — объяснимо применением сертификата."
+        )
+      else:
+        warnings.append(
+            f"Цена оправы на бланке ({b_frame_price} ₽, со скидкой"
+            f" {expected_f_price} ₽) отличается от Битрикс ({bitrix_f_price} ₽)."
+        )
 
   return critical_errors, warnings, passed_checks

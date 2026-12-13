@@ -213,25 +213,33 @@ def scroll_card_to_bottom(page, card_context, max_scroll_seconds, step_delay_ms)
 
     step += 1
 
-    for _ in range(4):
-      page.mouse.wheel(0, 1200)
-      page.wait_for_timeout(200)
+    for _ in range(3):
+      page.mouse.wheel(0, 1500)
+      page.wait_for_timeout(120)
 
+    scrolled_any = False
     try:
-      card_context.locator("body").evaluate("""() => {
-                window.scrollBy(0, 3000);
+      scrolled_any = card_context.locator("body").evaluate("""() => {
+                let moved = false;
+                const prevWinY = window.scrollY;
+                window.scrollBy(0, 3500);
+                if (window.scrollY > prevWinY + 5) moved = true;
+
                 const all = document.querySelectorAll('div, main, section');
                 for (const el of all) {
                     const style = window.getComputedStyle(el);
                     if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 50) {
-                        el.scrollTop += 3000;
+                        const prevTop = el.scrollTop;
+                        el.scrollTop += 3500;
+                        if (el.scrollTop > prevTop + 5) moved = true;
                     }
                 }
+                return moved;
             }""")
     except Exception:
       pass
 
-    page.wait_for_timeout(step_delay_ms)
+    page.wait_for_timeout(min(step_delay_ms, 800))
 
     current_items_count = card_context.locator(
         ".crm-entity-stream-section"
@@ -243,14 +251,14 @@ def scroll_card_to_bottom(page, card_context, max_scroll_seconds, step_delay_ms)
 
     if current_items_count == last_items_count:
       no_new_items_streak += 1
-      if no_new_items_streak >= 4:
+      # Если скролл упёрся в дно страницы или 2 шага подряд нет новых событий — выходим сразу
+      if (not scrolled_any and no_new_items_streak >= 1) or no_new_items_streak >= 2:
         print("   -> Достигнут конец ленты!")
         break
     else:
       no_new_items_streak = 0
       last_items_count = current_items_count
-      
-####################
+
 
 def download_all_attached_images(page, card_context, base_url, save_dir):
   """Проходит по всем блокам ленты, активирует LazyLoad и скачивает все фото в оригинале."""

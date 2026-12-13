@@ -1,15 +1,19 @@
 import configparser
+import json
 from pathlib import Path
 import re
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = PROJECT_ROOT / "src"
 CONFIG_PATH = PROJECT_ROOT / "config.ini"
+RULES_CONFIG_PATH = PROJECT_ROOT / "rules_config.json"
 
 EXAMPLES_DIR = PROJECT_ROOT / "examples"
 TEMP_DIR = PROJECT_ROOT / "temp"
 DUMPS_DIR = TEMP_DIR / "dumps"
 IMAGES_DIR = TEMP_DIR / "downloaded_images"
+LOGS_DIR = TEMP_DIR / "logs"
+REPORTS_DIR = TEMP_DIR / "bug_reports"
 
 
 def ensure_dirs():
@@ -17,6 +21,8 @@ def ensure_dirs():
   DUMPS_DIR.mkdir(parents=True, exist_ok=True)
   IMAGES_DIR.mkdir(parents=True, exist_ok=True)
   EXAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+  LOGS_DIR.mkdir(parents=True, exist_ok=True)
+  REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_config():
@@ -24,6 +30,14 @@ def load_config():
   if CONFIG_PATH.exists():
     cfg.read(CONFIG_PATH, encoding="utf-8")
   return cfg
+
+
+def get_rules_config():
+  """Загружает справочники линз, покрытий, прайс-конструктор и алиасы полей из rules_config.json."""
+  if RULES_CONFIG_PATH.exists():
+    with open(RULES_CONFIG_PATH, "r", encoding="utf-8") as f:
+      return json.load(f)
+  return {}
 
 
 def get_bitrix_settings():

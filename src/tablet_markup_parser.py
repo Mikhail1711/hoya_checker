@@ -51,23 +51,57 @@ TABLET_TYPE_ZONE = (0.648, 0.625, 0.778, 0.755)
 TABLET_ASPHERIC_CHECKBOX = (0.146, 0.855, 0.168, 0.925)
 
 def load_tablet_templates():
-  """Загружает эталон(ы) нижней панели планшета из examples/tablet/."""
+  """Загружает эталон(ы) нижней панели планшета из examples/tablet/ с кэшированием ORB-признаков."""
   templates = []
   if not os.path.exists(TABLET_EXAMPLES_DIR):
     return templates
 
+  ensure_dirs()
+  img_files = sorted([
+      f for f in os.listdir(TABLET_EXAMPLES_DIR)
+      if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+  ])
+  if not img_files:
+    return templates
+
+  from datetime import datetime
+  latest_mtime = max(
+      os.stat(os.path.join(TABLET_EXAMPLES_DIR, f)).st_mtime for f in img_files
+  )
+  date_tag = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m")
   orb = getattr(cv2, "ORB_create")(nfeatures=2500)
-  for fname in sorted(os.listdir(TABLET_EXAMPLES_DIR)):
-    if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-      continue
+
+  for fname in img_files:
     fpath = os.path.join(TABLET_EXAMPLES_DIR, fname)
+    st = os.stat(fpath)
+    sig = f"{fname}:{st.st_size}:{int(st.st_mtime)}"
+    cache_npz = DUMPS_DIR / f"tablet_cache_{date_tag}_{os.path.splitext(fname)[0]}.npz"
+
     img_arr = np.fromfile(fpath, dtype=np.uint8)
     tpl_img = cv2.imdecode(img_arr, cv2.IMREAD_GRAYSCALE)
     if tpl_img is None:
       continue
-
     h_t, w_t = tpl_img.shape[:2]
-    kp, des = orb.detectAndCompute(tpl_img, None)
+
+    kp, des = None, None
+    if cache_npz.exists():
+      try:
+        data = np.load(cache_npz, allow_pickle=False)
+        if str(data["sig"]) == sig:
+          pts = data["pts"]
+          des = data["des"]
+          kp = [cv2.KeyPoint(float(x), float(y), 31) for x, y in pts]
+      except Exception:
+        kp, des = None, None
+
+    if kp is None or des is None:
+      kp, des = orb.detectAndCompute(tpl_img, None)
+      if des is not None and len(kp) >= 30:
+        for old_f in DUMPS_DIR.glob(f"tablet_cache_*_{os.path.splitext(fname)[0]}.npz"):
+          old_f.unlink(missing_ok=True)
+        pts = np.array([k.pt for k in kp], dtype=np.float32)
+        np.savez_compressed(cache_npz, sig=np.array(sig), pts=pts, des=des)
+
     if des is not None and len(kp) >= 30:
       templates.append({
           "name": fname,
@@ -79,6 +113,7 @@ def load_tablet_templates():
           "grid_cells": [],
       })
   return templates
+
 
 def _prepare_tablet_cell_pil(crop_bgr):
   """Готовит вырезанную серую плашку планшета для PARSeq."""
@@ -173,11 +208,11 @@ def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
       cv2.imwrite(tmp_t, enlarged_t, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
       t_words = run_ocr(tmp_t)
       raw_t = " ".join([w["text"] for w in t_words]).lower()
-      if "ацетат" in raw_t:
+      if "ацет" in raw_t:
         frame_type_str = "Ацетат"
       elif "метал" in raw_t:
         frame_type_str = "Металл"
-      elif "без" in raw_t or "обод" in raw_t:
+      elif any(k in raw_t for k in ("без", "обод", "езо", "дка")):
         frame_type_str = "Без ободка"
       else:
         frame_type_str = re.sub(r"[><\|/\\]+", "", raw_t).strip().capitalize()

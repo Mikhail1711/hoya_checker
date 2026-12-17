@@ -314,188 +314,154 @@ def find_lens_headers(box, ocr_words):
   return best_cat, best_col
 
 
-def resolve_small_option_label(box, ocr_words, w_img):
-  """Для мелкого квадрата читает подпись СПРАВА. Если это SUN Pro — смотрит строку выше для уточнения."""
-  cy = box["cy"]
-  bx_right = box["x"] + box["w"]
-
-  row_words = [
-      w
-      for w in ocr_words
-      if abs(((w["y1"] + w["y2"]) / 2) - cy) <= box["h"] * 1.15
-  ]
-  # Берём слова строго справа от квадратика (до 14% ширины бланка, чтобы не цеплять соседнюю колонку)
-  right_words = [
-      w for w in row_words if 0 <= (w["x1"] - bx_right) <= w_img * 0.14
-  ]
-  right_words.sort(key=lambda item: item["x1"])
-  label = " ".join([w["text"] for w in right_words]).strip()
-  # Убираем распознанные пустые квадратики в начале подписи (вроде [], [0], () и т.п.)
-  label = re.sub(r"^[\[\]\(\)0оОoO\|]+\s*", "", label).strip()
-
-  # Если это SUN Pro, ищем родительскую опцию строкой выше (СОЛНЦЕЗАЩИТНЫЕ / ФОТОХРОМ / ПОЛЯРИЗАЦИЯ)
-  if "sun" in label.lower() or "pro" in label.lower():
-    above_words = [
-        w
-        for w in ocr_words
-        if 0 < (cy - ((w["y1"] + w["y2"]) / 2)) <= box["h"] * 3.5
-        and abs(w["x1"] - bx_right) <= w_img * 0.12
-    ]
-    above_str = " ".join([w["text"].lower() for w in above_words])
-    if "солнц" in above_str:
-      return f"СОЛНЦЕЗАЩИТНЫЕ -> {label}"
-    elif "фотохром" in above_str:
-      return f"ФОТОХРОМ -> {label}"
-    elif "поляриз" in above_str:
-      return f"ПОЛЯРИЗАЦИЯ -> {label}"
-
-  return label
+def _normalize_points_by_bbox(pts):
+  """Нормирует список (x, y) в диапазон [0..1] относительно крайних квадратов самой сетки."""
+  if len(pts) < 2:
+    return [(0.0, 0.0) for _ in pts]
+  xs = [p[0] for p in pts]
+  ys = [p[1] for p in pts]
+  min_x, max_x = min(xs), max(xs)
+  min_y, max_y = min(ys), max(ys)
+  span_x = max(1e-6, max_x - min_x)
+  span_y = max(1e-6, max_y - min_y)
+  return [((x - min_x) / span_x, (y - min_y) / span_y) for x, y in pts]
 
 
-def build_template_grid_map(tpl_path, w_t, h_t):
-  """Строит точную карту из 15/17 крупных и 12 мелких пустых квадратов эталона."""
-  ocr_words = run_ocr(tpl_path)
+def build_template_grid_map(tpl_path, w_t, h_t, tpl_name=""):
+  """Строит карту крупных и мелких квадратов эталона строго по координатам из rules_config.json
+  с инвариантностью к обрезке краёв изображения."""
+  rules = get_rules_config()
+  large_cfg_map = rules.get("large_lenses_map", {}).get(tpl_name, [])
+  small_map = rules.get("small_options_map", [])
+
   _, _, all_boxes, _ = detect_checkboxes_by_scale(tpl_path, debug_boxes=False)
-
-  cat_keywords = [
-      ("Однофокальные линзы", ["однофокальн"]),
-      ("Прогрессивные линзы", ["прогрессив"]),
-      ("Офисные линзы", ["офисн"]),
-      ("С поддержкой аккомодации", ["аккомодац"]),
-  ]
-  col_keywords = [
-      ("ЛЮКС", ["люкс"]),
-      ("ПРЕМИУМ", ["премиум", "пр€миум"]),
-      ("БИЗНЕС", ["бизнес", "бизн€с"]),
-  ]
-
-  found_cats = []
-  found_cols = []
-  for w in ocr_words:
-    t_low = w["text"].lower()
-    cy_w = (w["y1"] + w["y2"]) / 2.0
-    cx_w = (w["x1"] + w["x2"]) / 2.0
-    for c_name, keys in cat_keywords:
-      if any(k in t_low for k in keys):
-        found_cats.append((cy_w, c_name))
-    for col_name, keys in col_keywords:
-      if any(k in t_low for k in keys):
-        found_cols.append((cx_w, cy_w, col_name))
-
-  # На чистом эталоне настоящие пустые квадраты имеют белый центр (fill <= 0.02, std <= 15)
   clean_empty_boxes = [
       b for b in all_boxes
-      if b["fill_ratio"] <= 0.02 and b.get("std_dev", 0) <= 15.0
+      if b["fill_ratio"] <= 0.05 and b.get("std_dev", 0) <= 22.0
   ]
 
   large_boxes = [
       b for b in clean_empty_boxes
-      if b["type"] == "large_lens" and h_t * 0.14 <= b["cy"] <= h_t * 0.68
+      if b["type"] == "large_lens"
+      and w_t * 0.25 <= b["cx"] <= w_t * 0.98
+      and h_t * 0.14 <= b["cy"] <= h_t * 0.68
   ]
-  # Группируем крупные квадраты по X-колонкам, чтобы знать индекс (1.74 / 1.67 / 1.6) даже если OCR не прочитал цифру
   large_boxes.sort(key=lambda b: (b["x"] // 40, b["y"]))
 
-  grid_cells = []
-  # Считаем номер строки внутри каждого блока/колонки (0 -> 1.74, 1 -> 1.67, 2 -> 1.6)
-  index_by_row_order = ["1.74", "1.67", "1.6"]
-  # 1. Предварительно определяем категорию и колонку для каждого крупного квадрата
-  enriched_large = []
-  section_y_groups = {}
-
-  for box in large_boxes:
-    above_cats = [(box["cy"] - y, name) for y, name in found_cats if y < box["cy"]]
-    cat_name = min(above_cats, key=lambda item: item[0])[1] if above_cats else "Не определено"
-
-    if box["cx"] < w_t * 0.46:
-      col_name = "ЛЮКС"
-    elif box["cx"] < w_t * 0.74:
-      col_name = "ПРЕМИУМ"
-    else:
-      col_name = "БИЗНЕС"
-
-    sec_key = (cat_name, col_name)
-    section_y_groups.setdefault(sec_key, []).append(box["y"])
-    enriched_large.append((box, cat_name, col_name))
-
-  # 2. Определяем индекс (1.74 / 1.67 / 1.6) и цену внутри каждой секции (категория + колонка)
-  for box, cat_name, col_name in enriched_large:
-    row_words = [
-        w for w in ocr_words
-        if abs(((w["y1"] + w["y2"]) / 2.0) - box["cy"]) <= box["h"] * 1.15
-    ]
-    left_words = [
-        w for w in row_words if -8 <= (box["x"] - w["x2"]) <= box["w"] * 4.2
-    ]
-    left_words.sort(key=lambda item: item["x1"])
-    left_str = " ".join([w["text"] for w in left_words]).strip()
-
-    idx_match = re.search(r"(?<!\d)(1[.,]74|1[.,]67|1[.,]60?)", left_str)
-    if idx_match:
-      lens_index = idx_match.group(1).replace(",", ".")
-      if lens_index == "1.60":
-        lens_index = "1.6"
-    else:
-      ys = sorted(section_y_groups[(cat_name, col_name)])
-      row_idx = ys.index(box["y"])
-      if len(ys) == 2:
-        # В блоке из 2 строк (напр. Однофокальные -> БИЗНЕС) идут 1.67 и 1.6
-        lens_index = ["1.67", "1.6"][min(row_idx, 1)]
-      else:
-        lens_index = index_by_row_order[row_idx % 3]
-
-    after_idx = left_str[idx_match.end() :] if idx_match else left_str
-    after_idx_joined = re.sub(r"(\d)\s+(\d)", r"\1\2", after_idx)
-    price_val = fix_ocr_number(after_idx_joined)
-
-    grid_cells.append({
-        "type": "large_lens",
-        "x": box["x"],
-        "y": box["y"],
-        "w": box["w"],
-        "h": box["h"],
-        "category": cat_name,
-        "tier": col_name,
-        "index": lens_index,
-        "price_ocr": price_val,
-        "raw_label": left_str,
-    })
-
-  # Мелкие квадраты опций (находятся в зоне y: 55%..85% высоты эталона, размер ~14x14 px)
   small_boxes = [
       b for b in clean_empty_boxes
       if b["type"] == "small_option"
       and b["w"] >= w_t * 0.0145
-      and h_t * 0.55 <= b["cy"] <= h_t * 0.85
+      and h_t * 0.67 <= b["cy"] <= h_t * 0.83
   ]
 
-  for box in small_boxes:
-    opt_label = resolve_small_option_label(box, ocr_words, w_t)
-    if not opt_label or "цвет" in opt_label.lower():
-      continue
-    opt_price = fix_ocr_number(opt_label, max_val=50000)
-    grid_cells.append({
-        "type": "small_option",
-        "x": box["x"],
-        "y": box["y"],
-        "w": box["w"],
-        "h": box["h"],
-        "option": opt_label,
-        "price_ocr": opt_price,
-    })
+  grid_cells = []
+
+  # --- 1. КРУПНЫЕ КВАДРАТЫ (ЛИНЗЫ) ПО НОРМИРОВАННЫМ КООРДИНАТАМ СЕТКИ ---
+  if large_boxes and large_cfg_map:
+    norm_detected = _normalize_points_by_bbox([(b["cx"], b["cy"]) for b in large_boxes])
+    norm_cfg = _normalize_points_by_bbox([(e["x_r"], e["y_r"]) for e in large_cfg_map])
+
+    for box, (gx, gy) in zip(large_boxes, norm_detected):
+      best_entry = None
+      best_score = 999.0
+      for entry, (cgx, cgy) in zip(large_cfg_map, norm_cfg):
+        dx = abs(gx - cgx)
+        dy = abs(gy - cgy)
+        if dx <= 0.08 and dy <= 0.05:
+          score = dx + dy * 2.0
+          if score < best_score:
+            best_score = score
+            best_entry = entry
+
+      if best_entry:
+        grid_cells.append({
+            "type": "large_lens",
+            "x": box["x"],
+            "y": box["y"],
+            "w": box["w"],
+            "h": box["h"],
+            "x_r": round(box["cx"] / float(w_t), 4),
+            "y_r": round(box["cy"] / float(h_t), 4),
+            "category": best_entry.get("category", "Не определено"),
+            "tier": best_entry.get("tier", "Не определено"),
+            "index": str(best_entry.get("index", "")),
+            "price": best_entry.get("price"),
+        })
+
+  # --- 2. МЕЛКИЕ КВАДРАТЫ (ОПЦИИ И ПОКРЫТИЯ) ПО ТОЧНЫМ КООРДИНАТАМ ---
+  if small_boxes and small_map:
+    for box in small_boxes:
+      bx_r = round(box["cx"] / float(w_t), 4)
+      by_r = round(box["cy"] / float(h_t), 4)
+      best_entry = None
+      best_score = 999.0
+      for entry in small_map:
+        dx = abs(bx_r - entry["x_r"])
+        dy = abs(by_r - entry["y_r"])
+        if dx <= 0.035 and dy <= 0.014:
+          score = dx + dy * 2.0
+          if score < best_score:
+            best_score = score
+            best_entry = entry
+
+      if best_entry:
+        grid_cells.append({
+            "type": "small_option",
+            "x": box["x"],
+            "y": box["y"],
+            "w": box["w"],
+            "h": box["h"],
+            "x_r": round(box["cx"] / float(w_t), 4),
+            "y_r": round(box["cy"] / float(h_t), 4),
+            "option": best_entry["option"],
+            "price": best_entry.get("price"),
+        })
 
   return grid_cells
 
 
 def load_template_features():
-  """Загружает эталонные бланки из examples/, строит их ORB-признаки и шахматную карту клеток."""
+  """Загружает эталонные бланки из examples/ и кэширует карту клеток с датой и именем эталонов."""
   templates = []
   if not os.path.exists(EXAMPLES_DIR):
     return templates
 
+  ensure_dirs()
+  img_files = sorted([
+      f for f in os.listdir(EXAMPLES_DIR)
+      if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+  ])
+  if not img_files:
+    return templates
+
+  # Формируем имя кэш-файла по дате изменения и именам эталонов (напр. templates_cache_2026-12_example_15_example_17.json)
+  from datetime import datetime
+  sig_parts = []
+  latest_mtime = 0
+  for fname in img_files:
+    st = os.stat(os.path.join(EXAMPLES_DIR, fname))
+    latest_mtime = max(latest_mtime, st.st_mtime)
+    sig_parts.append(f"{fname}:{st.st_size}:{int(st.st_mtime)}")
+
+  date_tag = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m")
+  cache_file = DUMPS_DIR / f"templates_cache_{date_tag}.json"
+  signature = "|".join(sig_parts)
+
+  cached_grids = {}
+  if cache_file.exists():
+    try:
+      with open(cache_file, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+      if payload.get("signature") == signature:
+        cached_grids = payload.get("grids", {})
+    except Exception:
+      cached_grids = {}
+
   orb = getattr(cv2, "ORB_create")(nfeatures=2500)
-  for fname in sorted(os.listdir(EXAMPLES_DIR)):
-    if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-      continue
+  need_save_cache = False
+
+  for fname in img_files:
     fpath = os.path.join(EXAMPLES_DIR, fname)
     img_arr = np.fromfile(fpath, dtype=np.uint8)
     tpl_img = cv2.imdecode(img_arr, cv2.IMREAD_GRAYSCALE)
@@ -505,7 +471,13 @@ def load_template_features():
     h_t, w_t = tpl_img.shape[:2]
     kp, des = orb.detectAndCompute(tpl_img, None)
     if des is not None and len(kp) >= 30:
-      grid_cells = build_template_grid_map(fpath, w_t, h_t)
+      if fname in cached_grids:
+        grid_cells = cached_grids[fname]
+      else:
+        grid_cells = build_template_grid_map(fpath, w_t, h_t, tpl_name=fname)
+        cached_grids[fname] = grid_cells
+        need_save_cache = True
+
       templates.append({
           "name": fname,
           "w": w_t,
@@ -515,6 +487,15 @@ def load_template_features():
           "des": des,
           "grid_cells": grid_cells,
       })
+
+  if need_save_cache:
+    # Удаляем устаревшие файлы кэша эталонов
+    for old_c in DUMPS_DIR.glob("templates_cache_*.json"):
+      if old_c != cache_file:
+        old_c.unlink(missing_ok=True)
+    with open(cache_file, "w", encoding="utf-8") as f:
+      json.dump({"signature": signature, "grids": cached_grids}, f, ensure_ascii=False, indent=2)
+
   return templates
 
 
@@ -634,11 +615,13 @@ def align_and_validate_blank(image_path, templates):
 
 
 def detect_checked_cells_by_template(aligned_path, grid_cells):
-  """Проверяет центр каждой известной клетки из эталона на наличие галочки (без наезда на рамку)."""
-  img = cv2.imread(aligned_path, cv2.IMREAD_GRAYSCALE)
-  if img is None:
+  """Проверяет центр каждой известной клетки из эталона на наличие галочки
+  (защищено от частичного перекрытия чёрным заушником оправы)."""
+  img_bgr = cv2.imread(aligned_path)
+  if img_bgr is None:
     return [], []
 
+  img = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
   h_img, w_img = img.shape[:2]
   thresh = cv2.adaptiveThreshold(
       img, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 11
@@ -649,8 +632,10 @@ def detect_checked_cells_by_template(aligned_path, grid_cells):
 
   for cell in grid_cells:
     x, y, w, h = cell["x"], cell["y"], cell["w"], cell["h"]
-    pad_x = max(3, int(w * 0.30))
-    pad_y = max(3, int(h * 0.30))
+    is_small = cell["type"] == "small_option"
+    pad_ratio = 0.22 if is_small else 0.28
+    pad_x = max(2, int(w * pad_ratio))
+    pad_y = max(2, int(h * pad_ratio))
 
     x1 = max(0, x + pad_x)
     y1 = max(0, y + pad_y)
@@ -664,16 +649,30 @@ def detect_checked_cells_by_template(aligned_path, grid_cells):
     fill = cv2.countNonZero(inner_bin) / float(inner_bin.size)
     std_val = float(np.std(inner_gray))
 
-    # Галочка ручкой даёт заполнение 0.24..0.62 (ниже 0.24 — шум сжатия JPEG/WebP в пустом квадрате)
-    if 0.24 <= fill <= 0.62 and std_val > 38.0:
-      if cell["type"] == "large_lens":
-        item = dict(cell)
-        item["fill_ratio"] = round(fill, 3)
-        selected_lenses.append(item)
-      elif cell["type"] == "small_option":
+    if is_small:
+      # Мелкие квадраты опций (14x15 px): галочка даёт заполнение 0.17..0.65
+      if 0.17 <= fill <= 0.65 and std_val > 34.0:
         item = dict(cell)
         item["fill_ratio"] = round(fill, 3)
         selected_options.append(item)
+    else:
+      # Крупные квадраты линз (23x24 px): защищаем от частичного перекрытия чёрным заушником
+      mid_y = inner_bin.shape[0] // 2
+      if mid_y > 0:
+        top_fill = cv2.countNonZero(inner_bin[:mid_y, :]) / float(inner_bin[:mid_y, :].size)
+        bot_fill = cv2.countNonZero(inner_bin[mid_y:, :]) / float(inner_bin[mid_y:, :].size)
+        if min(top_fill, bot_fill) < 0.06 and max(top_fill, bot_fill) > 0.55:
+          continue
+
+      if 0.23 <= fill <= 0.60 and std_val > 38.0:
+        item = dict(cell)
+        item["fill_ratio"] = round(fill, 3)
+        selected_lenses.append(item)
+
+  # На бланке выбирается только одна пара линз — если кандидатов > 1, берём наиболее похожий на галочку (~0.35)
+  if len(selected_lenses) > 1:
+    selected_lenses.sort(key=lambda c: abs(c["fill_ratio"] - 0.35))
+    selected_lenses = [selected_lenses[0]]
 
   return selected_lenses, selected_options
 
@@ -793,9 +792,11 @@ def find_best_blank_candidate():
     )
 
     if geometrically_valid or len(matched_phrases) >= 3:
+      file_size_kb = round(os.path.getsize(fpath) / 1024.0, 1)
       candidates.append({
           "index": idx,
           "fname": fname,
+          "file_size_kb": file_size_kb,
           "score": score,
           "w_img": w_img,
           "h_img": h_img,

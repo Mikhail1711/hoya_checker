@@ -1,4 +1,5 @@
 from datetime import datetime
+import time
 import os
 import re
 import json
@@ -6,7 +7,9 @@ import subprocess
 import sys
 import traceback
 import zipfile
-from bitrix_parser import run_bitrix_parser
+import warnings
+
+from bitrix_parser import run_bitrix_parser, launch_chrome_with_mode
 from config_loader import (
     DUMPS_DIR,
     LOGS_DIR,
@@ -24,6 +27,7 @@ os.system("")
 os.environ.setdefault("ONEDNN_MAX_CPU_ISA", "AVX")
 os.environ.setdefault("MKL_ENABLE_INSTRUCTIONS", "AVX")
 os.environ.setdefault("ATEN_CPU_CAPABILITY", "default")
+warnings.filterwarnings("ignore", category=FutureWarning)
 
 RED = "\033[91m"
 YELLOW = "\033[93m"
@@ -60,7 +64,11 @@ class TeeLogger:
       or stripped.startswith("Старт локального")
       or stripped.startswith("Загружено эталонов")
       or stripped.startswith("Результат сохранён")
-      or stripped.startswith("Using cache found")
+      or "Using cache found" in stripped
+      or "FutureWarning" in stripped
+      or "warnings.warn" in stripped
+      or "Intel oneMKL WARNING" in stripped
+
     )
     is_important_prompt = any(
         k in clean_msg
@@ -98,7 +106,7 @@ def build_deal_url(deal_id, template):
 
 
 def create_bug_report_archive(log_path):
-  """Собирает лог сессии и рабочие дампы (без исходных фото клиентов) в ZIP-архив."""
+  """Собирает лог сессии и всю папку temp/dumps (включая кропы) в ZIP-архив."""
   ensure_dirs()
   stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
   zip_path = REPORTS_DIR / f"bug_report_{stamp}.zip"
@@ -106,22 +114,18 @@ def create_bug_report_archive(log_path):
   with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
     if os.path.exists(log_path):
       zf.write(log_path, arcname=os.path.basename(log_path))
-    for fname in (
-        "pdf_parsed_data.xml",
-        "bitrix_full_data.xml",
-        "blank_local_data.json",
-    ):
-      fpath = DUMPS_DIR / fname
-      if fpath.exists():
-        zf.write(fpath, arcname=f"dumps/{fname}")
+    if DUMPS_DIR.exists():
+      for root, _, files in os.walk(DUMPS_DIR):
+        for file in files:
+          full_p = os.path.join(root, file)
+          rel_p = os.path.relpath(full_p, DUMPS_DIR)
+          zf.write(full_p, arcname=f"dumps/{rel_p}")
 
   print(f"\n{BOLD}{CYAN}Архив с диагностикой создан:{RESET}\n  {zip_path}")
   print(
       f"{YELLOW}Отправьте этот файл разработчику (на почту или в GitHub Issues)"
       f" с кратким описанием проблемы.{RESET}"
   )
-
-  # Открываем папку с архивом в проводнике Windows или файловом менеджере Linux
   try:
     if sys.platform == "win32":
       subprocess.Popen(["explorer", "/select,", str(zip_path)])
@@ -224,6 +228,35 @@ def check_single_order(b_settings):
     )
   print("=" * 70)
 
+  # Сводка по наименованию линз и покрытий из Битрикс24 и PDF
+  b_products = bitrix_data.get("products", [])
+  b_lens_names = sorted({
+      p.get("name", "")
+      for p in b_products
+      if "оправа" not in p.get("name", "").lower()
+      and "солнцезащитные очки" not in p.get("name", "").lower()
+      and p.get("price", 0) > 0
+  })
+  p_rl = pdf_data.get("right_left_parameters", {})
+  p_lens_r = p_rl.get("Линза", {}).get("Right") or "—"
+  p_coat_r = p_rl.get("Покрытие", {}).get("Right") or ""
+  p_filt_r = next(
+      (
+          v.get("Right")
+          for k, v in p_rl.items()
+          if any(h in k.lower() for h in ("ф/х", "поляриз", "фильтр"))
+          and isinstance(v, dict)
+      ),
+      "",
+  )
+  pdf_full_lens = " | ".join(
+      [x for x in (p_lens_r, p_coat_r, p_filt_r) if x and x != "-"]
+  )
+
+  print(f"\n{BOLD}{CYAN}--- 0. ЛИНЗЫ И ПОКРЫТИЯ (БИТРИКС ↔ PDF) ---{RESET}")
+  print(f"  Битрикс24: {'; '.join(b_lens_names) if b_lens_names else 'не найдены'}")
+  print(f"  PDF HOYA:  {pdf_full_lens}")
+
   print(f"\n{BOLD}{CYAN}--- 1. ДАННЫЕ С ФОТО БУМАЖНОГО БЛАНКА ---{RESET}")
   if blank_data and blank_data.get("is_order_blank"):
     print(f"  Файл фото:      {blank_data.get('analyzed_file')}")
@@ -247,7 +280,7 @@ def check_single_order(b_settings):
       for l in lenses:
         print(
             f"  Линзы (чекбокс): {BOLD}{l.get('category')} | {l.get('tier')} |"
-            f" индекс {l.get('index')} | {l.get('price_ocr')} ₽{RESET}"
+            f" индекс {l.get('index')} | {l.get('price') or l.get('price_ocr')} ₽{RESET}"
         )
     else:
       print(f"  Линзы (чекбокс): {YELLOW}не распознаны / не отмечены{RESET}")
@@ -311,37 +344,62 @@ def check_single_order(b_settings):
     print(f"  {GREEN}[OK] {ok}{RESET}")
 
   print("\n" + "=" * 70)
+  return target_url
 
 
 def run_pipeline():
   ensure_dirs()
   stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
   log_path = str(LOGS_DIR / f"session_{stamp}.log")
-  sys.stdout = TeeLogger(log_path)
+  logger = TeeLogger(log_path)
+  sys.stdout = logger
+  sys.stderr = logger
 
   b_settings = get_bitrix_settings()
   print(f"{BOLD}{CYAN}=== СИСТЕМА ПРОВЕРКИ ЗАКАЗОВ ОПТИКИ ==={RESET}")
 
   while True:
+    last_deal_url = None
     try:
-      check_single_order(b_settings)
+      last_deal_url = check_single_order(b_settings)
     except Exception:
       print(f"\n{RED}[СБОЙ ПРИ ПРОВЕРКЕ ЗАКАЗА]:{RESET}")
       traceback.print_exc()
 
-    print(
-        f"\n{BOLD}Дальнейшие действия:{RESET}\n"
-        "  [Enter] — проверить следующий заказ\n"
-        "  [R]     — сообщить об ошибке (сохранить архив с логами)\n"
-        "  [Q]     — выйти из программы"
-    )
-    choice = input("> ").strip().lower()
-    if choice in ("q", "й", "exit", "quit"):
-      break
-    elif choice in ("r", "к", "report"):
-      create_bug_report_archive(log_path)
-      again = input("\nНажмите Enter для проверки следующего заказа или Q для выхода: ").strip().lower()
-      if again in ("q", "й", "exit", "quit"):
+    while True:
+      print(
+          f"\n{BOLD}Дальнейшие действия:{RESET}\n"
+          "  [Enter] — проверить следующий заказ\n"
+          "  [O]     — открыть сделку в Chrome (под профилем бота)\n"
+          "  [R]     — сообщить об ошибке (сохранить архив с логами и кропами)\n"
+          "  [Q]     — выйти из программы"
+      )
+      choice = input("> ").strip().lower()
+      if choice in ("q", "й", "exit", "quit"):
+        return
+      elif choice in ("o", "щ", "open"):
+        if last_deal_url:
+          print(f"   -> Переключаю Chrome в видимый режим и открываю сделку: {last_deal_url}")
+          port = b_settings["debug_port"]
+          if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          else:
+            subprocess.run(["pkill", "-f", f"remote-debugging-port={port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          time.sleep(1.0)
+          launch_chrome_with_mode(b_settings, headless=False, start_url=last_deal_url)
+          opened_visible_chrome = True
+        else:
+          print(f"   -> {YELLOW}Ссылка на сделку недоступна.{RESET}")
+      elif choice in ("r", "к", "report"):
+        create_bug_report_archive(log_path)
+      else:
+        if opened_visible_chrome:
+          port = b_settings["debug_port"]
+          if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          else:
+            subprocess.run(["pkill", "-f", f"remote-debugging-port={port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          time.sleep(0.8)
         break
 
 

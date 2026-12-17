@@ -222,9 +222,11 @@ def run_all_validations(structured_data, blank_data, tablet_data=None):
     p_model = p_gen.get("Модель", "")
 
     if f_model_b and p_model:
-      if f_model_b.lower() == p_model.lower():
+      fm_low = f_model_b.lower().strip()
+      pm_low = p_model.lower().strip()
+      if fm_low == pm_low or fm_low in pm_low or pm_low in fm_low:
         passed_checks.append(
-            f"Модель оправы совпадает в Битрикс и PDF ({p_model})."
+            f"Модель оправы совпадает в Битрикс и PDF ({f_model_b} / {p_model})."
         )
       else:
         critical_errors.append(
@@ -476,17 +478,27 @@ def run_all_validations(structured_data, blank_data, tablet_data=None):
     )
   else:
     # 7.1. Надёжные поля фото: чекбокс линзы (категория, пакет, индекс) и цена конструктор
+    b_fname = str(blank_data.get("analyzed_file") or "")
+    b_fsize = blank_data.get("analyzed_file_size_kb")
+    if b_fname.lower().endswith(".webp") or (isinstance(b_fsize, (int, float)) and b_fsize < 150):
+      size_str = f"{b_fsize} КБ" if b_fsize else "малый размер"
+      warnings.append(
+          f"Фото бумажного бланка ({b_fname}, {size_str}) сильно сжато — качество распознавания может быть снижено."
+      )
+
     b_lenses = blank_data.get("selected_lenses", [])
     b_opts = blank_data.get("selected_options", [])
     opts_price_sum = sum(
-        o.get("price_ocr") for o in b_opts if isinstance(o.get("price_ocr"), int)
+        (o.get("price") or o.get("price_ocr"))
+        for o in b_opts
+        if isinstance((o.get("price") or o.get("price_ocr")), int)
     )
 
     if b_lenses:
       paper_lens = b_lenses[0]
       paper_cat = paper_lens.get("category", "")
       paper_idx = paper_lens.get("index")
-      paper_lens_price = paper_lens.get("price_ocr")
+      paper_lens_price = paper_lens.get("price") or paper_lens.get("price_ocr")
 
       if paper_idx:
         if paper_idx in both_lenses_str.replace("1.60", "1.6"):
@@ -554,6 +566,75 @@ def run_all_validations(structured_data, blank_data, tablet_data=None):
         p_rl, p_aliases.get("coating", ["покрытие"]), {}
     )
     pdf_all_opts = f"{pdf_filter_dict} {pdf_coating_dict} {p_opts}".lower()
+
+    cc_kws = rules.get("coating_and_color_keywords", {})
+    paper_opts_str = " ".join(
+        [str(o.get("option", "")) for o in b_opts]
+    ).lower()
+    bitrix_lenses_low = bitrix_lenses_text.lower()
+    pdf_coat_low = str(pdf_coating_dict).lower()
+    pdf_tint_low = f"{pdf_filter_dict} {p_opts.get('Окрашивание', '')}".lower()
+
+    # А) Сверка Blue Control и Для вождения (Битрикс ↔ Бланк ↔ PDF)
+    for feat_key, feat_label in [
+        ("blue_control", "Blue Control"),
+        ("drive", "Для вождения (Drive)"),
+    ]:
+      kws = cc_kws.get(feat_key, [])
+      in_bitrix = any(k in bitrix_lenses_low for k in kws)
+      in_paper = any(k in paper_opts_str for k in kws)
+      in_pdf = any(k in pdf_coat_low for k in kws)
+
+      if (in_bitrix or in_paper) and not in_pdf:
+        src_hint = "Битрикс24" if in_bitrix else "бумажном бланке"
+        critical_errors.append(
+            f"В {src_hint} указана опция «{feat_label}», но в PDF покрытие не выбрано!"
+        )
+      elif in_pdf and not (in_bitrix or in_paper):
+        warnings.append(
+            f"В PDF выбрано покрытие «{feat_label}», но в Битрикс/бланке оно не найдено."
+        )
+      elif in_pdf and (in_bitrix or in_paper):
+        passed_checks.append(
+            f"Покрытие «{feat_label}» подтверждено в PDF и заказе."
+        )
+
+    # Б) Фотохром и Тонирование (учитываем, что «монолит» бывает и у фотохрома, и у окрашивания)
+    photo_kws = cc_kws.get("photochromic", ["фотохром", "sensity"])
+    tinted_kws = cc_kws.get("tinted", ["солнцезащит", "градиент", "зеркало"])
+
+    paper_has_photo = any(k in paper_opts_str for k in photo_kws)
+    bitrix_has_photo = any(k in bitrix_lenses_low for k in photo_kws)
+    pdf_has_photo = any(k in f"{pdf_filter_dict} {pdf_coat_low}".lower() for k in photo_kws)
+
+    if (paper_has_photo or bitrix_has_photo) and not pdf_has_photo:
+      critical_errors.append(
+          "В заказе/бланке указан ФОТОХРОМ, но в PDF он не выбран!"
+      )
+    elif pdf_has_photo and (paper_has_photo or bitrix_has_photo):
+      passed_checks.append("Фотохромные линзы подтверждены в PDF и заказе.")
+
+    paper_has_tint = any(k in paper_opts_str for k in tinted_kws) or (
+        "монолит" in paper_opts_str and not paper_has_photo
+    )
+    bitrix_has_tint = any(k in bitrix_lenses_low for k in tinted_kws) or (
+        "монолит" in bitrix_lenses_low and not bitrix_has_photo
+    )
+    pdf_has_tint = (
+        any(k in pdf_tint_low for k in tinted_kws)
+        or (
+            str(p_opts.get("Окрашивание", "")).strip() not in ("", "-", "No color")
+        )
+    )
+
+    if (paper_has_tint or bitrix_has_tint) and not pdf_has_tint:
+      critical_errors.append(
+          "В заказе/бланке указано тонирование (солнцезащитные/градиент/окрашивание), но в PDF окрашивание не задано!"
+      )
+    elif pdf_has_tint and (paper_has_tint or bitrix_has_tint):
+      passed_checks.append(
+          "Тонирование/окрашивание линз подтверждено в PDF и заказе."
+      )
 
     if color_filled:
       has_pdf_filter = any(

@@ -34,22 +34,25 @@ def pil_to_parseq_tensor(pil_img):
 
 
 def is_dash_or_empty_crop(norm_gray):
-  """Определяет, содержит ли ячейка только горизонтальный прочерк или пустоту."""
+  """Определяет, пуста ли ячейка (или содержит только прочерк / остаток рамки)."""
   h, w = norm_gray.shape
-  if h < 8 or w < 8:
+  if h < 10 or w < 10:
     return True
-  center = norm_gray[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)]
+  # Берём строго центральную зону (отступаем от границ таблицы по 22% сверху/снизу и 16% по бокам)
+  center = norm_gray[int(h * 0.22) : int(h * 0.78), int(w * 0.16) : int(w * 0.84)]
   if center.size == 0:
     return True
   _, binary = cv2.threshold(
       center, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
   )
   ys, xs = np.where(binary > 0)
-  if len(ys) < 12:
+  # Если в центре меньше 32 тёмных пикселей — ячейка пустая
+  if len(ys) < 32:
     return True
   ink_height = int(ys.max() - ys.min() + 1)
   ink_width = int(xs.max() - xs.min() + 1)
-  if ink_height < center.shape[0] * 0.28 and ink_width > ink_height * 2.2:
+  # Горизонтальный прочерк или линия рамки (малая высота < 35% центра и вытянутость > 2.1)
+  if ink_height < center.shape[0] * 0.35 and ink_width > ink_height * 2.1:
     return True
   return False
 
@@ -66,7 +69,7 @@ def preprocess_crop_for_ocr(crop_bgr, is_line_field=False, is_rx_cell=False):
   norm = cv2.divide(enhanced, bg, scale=255)
 
   h, w = norm.shape
-  pad_x = max(1, int(w * 0.04))
+  pad_x = max(1, int(w * 0.07))
   pad_y = max(1, int(h * 0.04))
   if w > 12 and h > 12:
     norm = norm[pad_y : h - pad_y, pad_x : w - pad_x]
@@ -156,29 +159,44 @@ def fix_ocr_number(raw_str, max_val=170000):
       "I": "1", "l": "1", "|": "1",
   })
   fixed = raw_str.translate(trans)
-  # Склеиваем пробелы внутри чисел (напр. "15 800" -> "15800")
   fixed = re.sub(r"(\d)\s+(\d)", r"\1\2", fixed)
   m = re.search(r"(\d[\d\s]{2,8}\d)", fixed)
-  if m:
-    digits_only = re.sub(r"\s+", "", m.group(1))
-    if digits_only.isdigit():
-      val = int(digits_only)
-      # Убираем лишний ноль в конце, если OCR приклеил его (например, 7030000 -> 703000)
-      while val > max_val and str(val).endswith("0"):
-        val = int(str(val)[:-1])
-      # Рукописная '1' с длинным носиком часто читается OCR как '7' (703000 -> 103000)
-      if val > max_val and str(val).startswith("7"):
-        alt_val = int("1" + str(val)[1:])
-        if alt_val <= max_val:
-          return alt_val
-      return val
-  return None
+  if not m:
+    return None
+
+  digits_only = re.sub(r"\s+", "", m.group(1))
+  if not digits_only.isdigit():
+    return None
+
+  val = int(digits_only)
+  if val <= max_val:
+    return val
+
+  s_val = str(val)
+  # 1. Рукописная '1' с длинным носиком часто читается как '7' (напр. 703000 -> 103000)
+  if s_val.startswith("7"):
+    alt_1 = int("1" + s_val[1:])
+    if alt_1 <= max_val:
+      return alt_1
+  # 2. Линия таблицы слева прилипла как лишняя цифра спереди (напр. 120800 -> 20800)
+  if len(s_val) >= 6:
+    tail_val = int(s_val[1:])
+    if tail_val <= max_val:
+      return tail_val
+  # 3. Максимум один лишний ноль в конце (напр. 1030000 -> 103000)
+  if len(s_val) >= 6 and s_val.endswith("0"):
+    trimmed_zero = int(s_val[:-1])
+    if trimmed_zero <= max_val:
+      return trimmed_zero
+  return val
 
 
 def parse_rx_cell_text(raw_text, col_name):
   """Разбирает сырой текст из ячейки рецепта: возвращает основной вариант 
   и список кандидатов (с разделителем и без)."""
   cleaned = re.sub(r"[\r\n\t]+", " ", raw_text or "").strip()
+    # Если вертикальная граница ячейки распозналась как '1' перед знаком 
+  cleaned = re.sub(r"^1\s*([+-]\s*\d)", r"\1", cleaned)
   cleaned = re.sub(r"[^0-9.,+\-planPLAN\s]", "", cleaned).strip()
 
   if not cleaned or cleaned in ("-", ".", ","):

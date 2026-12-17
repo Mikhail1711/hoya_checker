@@ -1,9 +1,4 @@
-from blank_geometry_scanner import (
-    find_best_blank_candidate,
-    find_lens_headers,
-    is_similar,
-    resolve_small_option_label,
-)
+from blank_geometry_scanner import find_best_blank_candidate, is_similar 
 from config_loader import DUMPS_DIR
 from handwriting_ocr import extract_handwritten_zones, fix_ocr_number
 import json
@@ -22,7 +17,6 @@ def analyze_images_locally():
     return {"is_order_blank": False, "error": scan_res["error"]}
 
   best = scan_res["best"]
-  valid_small_hints = scan_res["valid_small_hints"]
 
   # 1. Распознаём рукописные поля ТОЛЬКО для одного победителя через PARSeq
   handwritten = {}
@@ -40,70 +34,12 @@ def analyze_images_locally():
     if tmp_aligned and os.path.exists(tmp_aligned):
       os.remove(tmp_aligned)
 
-  ocr_words = best["ocr_words"]
-  w_img = best["w_img"]
-  h_img = best["h_img"]
-  checked_boxes = best["checked_boxes"]
   lines_with_x = best["lines_with_x"]
   full_lines = [l["text"] for l in lines_with_x]
 
   # 2. Собираем отмеченные чекбоксы (линзы и опции)
-  if best.get("geometrically_valid"):
-    selected_lenses = best.get("tpl_lenses", [])
-    selected_options = best.get("tpl_opts", [])
-  else:
-    delivery_y = h_img
-    for l_obj in lines_with_x:
-      if is_similar("варианты доставки", l_obj["text"], threshold=0.70):
-        delivery_y = l_obj["y1"]
-        break
-
-    selected_lenses = []
-    selected_options = []
-
-    for box in checked_boxes:
-      if box["cy"] >= delivery_y:
-        continue
-
-      cy = box["cy"]
-      row_words = [
-          w
-          for w in ocr_words
-          if abs(((w["y1"] + w["y2"]) / 2) - cy) <= box["h"] * 1.15
-      ]
-
-      if box["type"] == "large_lens":
-        left_words = [
-            w for w in row_words if 0 <= (box["x"] - w["x2"]) <= w_img * 0.22
-        ]
-        left_words.sort(key=lambda item: item["x1"])
-        left_str = " ".join([w["text"] for w in left_words]).strip()
-
-        idx_match = re.search(r"\b(1[.,]74|1[.,]67|1[.,]6)\b", left_str)
-        if idx_match:
-          lens_index = idx_match.group(1).replace(",", ".")
-          after_idx = left_str[idx_match.end() :]
-          price_val = fix_ocr_number(after_idx)
-          cat_name, col_name = find_lens_headers(box, ocr_words)
-          selected_lenses.append({
-              "category": cat_name,
-              "tier": col_name,
-              "index": lens_index,
-              "price_ocr": price_val,
-              "raw_label": left_str,
-              "fill_ratio": box["fill_ratio"],
-          })
-
-      elif box["type"] == "small_option":
-        opt_label = resolve_small_option_label(box, ocr_words, w_img)
-        opt_low = opt_label.lower()
-        if any(h in opt_low for h in valid_small_hints):
-          opt_price = fix_ocr_number(opt_label, max_val=50000)
-          selected_options.append({
-              "option": opt_label,
-              "price_ocr": opt_price,
-              "fill_ratio": box["fill_ratio"],
-          })
+  selected_lenses = best.get("tpl_lenses", []) if best.get("geometrically_valid") else []
+  selected_options = best.get("tpl_opts", []) if best.get("geometrically_valid") else []
 
   # 3. Резервный поиск итоговой суммы, скидки и цвета по строкам печатного OCR
   total_to_pay = None
@@ -133,6 +69,7 @@ def analyze_images_locally():
   final_data = {
       "is_order_blank": True,
       "analyzed_file": best["fname"],
+      "analyzed_file_size_kb": best.get("file_size_kb"),
       "quality_score": best["score"],
       "selected_lenses": selected_lenses,
       "selected_options": selected_options,

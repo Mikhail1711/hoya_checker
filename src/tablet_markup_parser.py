@@ -13,42 +13,38 @@ from PIL import Image
 OUTPUT_TABLET_JSON = "tablet_markup_data.json"
 
 # Полная карта всех числовых ячеек на эталоне example_tablet.png (1745x503)
+# Точные пиксельно-пропорциональные координаты плашек на example_tablet.png
 TABLET_ZONES = {
-    # Даль (верхний ряд 0.305..0.435, нижний ряд 0.450..0.580)
-    "far_pd_right": (0.064, 0.305, 0.128, 0.435),
-    "far_pd_left": (0.064, 0.450, 0.128, 0.580),
-    "far_pd_bino": (0.135, 0.620, 0.198, 0.750),
-    "far_fh_right": (0.135, 0.305, 0.198, 0.435),
-    "far_fh_left": (0.135, 0.450, 0.198, 0.580),
+    # Даль
+    "far_pd_right": (0.060, 0.335, 0.125, 0.430),
+    "far_pd_left": (0.060, 0.460, 0.125, 0.555),
+    "far_pd_bino": (0.135, 0.585, 0.200, 0.680),
+    "far_fh_right": (0.135, 0.335, 0.200, 0.430),
+    "far_fh_left": (0.135, 0.460, 0.200, 0.555),
     # Промежуточный
-    "mid_pd_right": (0.215, 0.305, 0.279, 0.435),
-    "mid_pd_left": (0.215, 0.450, 0.279, 0.580),
-    "mid_fh_right": (0.286, 0.305, 0.350, 0.435),
-    "mid_fh_left": (0.286, 0.450, 0.350, 0.580),
+    "mid_fh_right": (0.278, 0.335, 0.343, 0.430),
+    "mid_fh_left": (0.278, 0.460, 0.343, 0.555),
     # Ближний
-    "near_pd_right": (0.366, 0.305, 0.430, 0.435),
-    "near_pd_left": (0.366, 0.450, 0.430, 0.580),
-    "near_fh_right": (0.437, 0.305, 0.501, 0.435),
-    "near_fh_left": (0.437, 0.450, 0.501, 0.580),
-    "near_inset_right": (0.508, 0.305, 0.572, 0.435),
-    "near_inset_left": (0.508, 0.450, 0.572, 0.580),
-    "reading_dist": (0.508, 0.620, 0.572, 0.750),
-    # Оправа (верхний A из 1-го запуска 0.215..0.345, B и мост из 2-го)
-    "frame_a": (0.761, 0.215, 0.825, 0.345),
-    "frame_b": (0.761, 0.340, 0.825, 0.470),
-    "frame_dbl": (0.761, 0.485, 0.825, 0.615),
-    "frame_facet": (0.761, 0.775, 0.825, 0.905),
+    "near_pd_right": (0.430, 0.335, 0.495, 0.430),
+    "near_pd_left": (0.430, 0.460, 0.495, 0.555),
+    "near_inset_right": (0.506, 0.335, 0.571, 0.430),
+    "near_inset_left": (0.506, 0.460, 0.571, 0.555),
+    "reading_dist": (0.506, 0.710, 0.571, 0.805),
+    # Оправа
+    "frame_a": (0.761, 0.210, 0.826, 0.305),
+    "frame_b": (0.761, 0.335, 0.826, 0.430),
+    "frame_dbl": (0.761, 0.460, 0.826, 0.555),
     # Посадка
-    "panto_angle": (0.928, 0.215, 0.992, 0.345),
-    "vertex_dist": (0.928, 0.340, 0.992, 0.470),
-    "wrap_angle": (0.928, 0.485, 0.992, 0.615),
+    "panto_angle": (0.923, 0.210, 0.988, 0.305),
+    "vertex_dist": (0.923, 0.335, 0.988, 0.430),
+    "wrap_angle": (0.923, 0.460, 0.988, 0.555),
 }
 
 # Широкая плашка «Тип» (Металл / Ацетат / Без ободка)
-TABLET_TYPE_ZONE = (0.648, 0.625, 0.778, 0.755)
+TABLET_TYPE_ZONE = (0.648, 0.585, 0.778, 0.680)
 
-# Квадратный чекбокс «Асферическая децентрация» слева снизу (в однофокальном режиме)
-TABLET_ASPHERIC_CHECKBOX = (0.146, 0.855, 0.168, 0.925)
+# Квадратный чекбокс «Асферическая децентрация» (справа внутри рамки внизу по центру)
+TABLET_ASPHERIC_CHECKBOX = (0.538, 0.892, 0.562, 0.955)
 
 def load_tablet_templates():
   """Загружает эталон(ы) нижней панели планшета из examples/tablet/ с кэшированием ORB-признаков."""
@@ -119,26 +115,34 @@ def _prepare_tablet_cell_pil(crop_bgr):
   """Готовит вырезанную серую плашку планшета для PARSeq."""
   gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
   h, w = gray.shape
-  px = max(1, int(w * 0.05))
-  py = max(1, int(h * 0.06))
-  if w > 12 and h > 12:
-    gray = gray[py : h - int(h * 0.14), px : w - px]
+  px = max(2, int(w * 0.08))
+  py_top = max(2, int(h * 0.10))
+  py_bot = max(2, int(h * 0.22))
+  if w > 16 and h > 16:
+    gray = gray[py_top : h - py_bot, px : w - px]
 
-  # Пустая серая плашка имеет почти однородный фон (std < 10)
-  if gray.size == 0 or float(np.std(gray)) < 10.0:
+  if gray.size == 0 or float(np.std(gray)) < 4.5:
     return None
 
-  norm = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+  p_low = float(np.percentile(gray, 2))
+  p_high = float(np.percentile(gray, 75))
+  if p_high - p_low < 15:
+    return None
+
+  norm = np.clip((gray.astype(np.float32) - p_low) * 255.0 / (p_high - p_low), 0, 255).astype(np.uint8)
+  norm = cv2.erode(norm, np.ones((2, 2), np.uint8), iterations=1)
   padded = cv2.copyMakeBorder(
       norm, 10, 10, 14, 14, cv2.BORDER_CONSTANT, value=255
   )
   rgb = cv2.cvtColor(padded, cv2.COLOR_GRAY2RGB)
   return Image.fromarray(rgb)
 
-def _parse_tablet_float(raw_txt, min_v, max_v, is_int=False):
+def _parse_tablet_float(raw_txt, min_v, max_v, is_int=False, has_degree=False):
   if not raw_txt:
     return None
-  cleaned = raw_txt.replace(",", ".").replace("°", "")
+  cleaned = raw_txt.replace(",", ".").replace("°", "").strip()
+  if has_degree:
+    cleaned = re.sub(r"[oOcC*]+$", "", cleaned)
   m = re.search(r"(\d+(?:\.\d+)?)", cleaned)
   if not m:
     return None
@@ -147,12 +151,21 @@ def _parse_tablet_float(raw_txt, min_v, max_v, is_int=False):
   except ValueError:
     return None
 
-  if not is_int and val > max_v and (val / 10.0) <= max_v and (val / 10.0) >= min_v:
+  # Если символ градуса '°' распознался как цифра в конце (напр. 3° -> 30 или 39, 14° -> 140)
+  if has_degree and val > max_v:
+    s_int = str(int(round(val)))
+    if len(s_int) >= 2:
+      alt_deg = float(s_int[:-1])
+      if min_v <= alt_deg <= max_v:
+        val = alt_deg
+
+  if val > max_v and (val / 10.0) <= max_v and (val / 10.0) >= min_v:
     val = round(val / 10.0, 1)
 
   if min_v <= val <= max_v:
     return int(round(val)) if is_int else val
   return None
+
 
 def _check_aspheric_checkbox(img_bgr, ocr_words):
   """Проверяет, есть ли на панели надпись 'Асферическая децентрация' и закрашен ли её чекбокс."""
@@ -178,6 +191,11 @@ def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
   if img is None:
     return None
 
+  debug_dir = DUMPS_DIR / "debug_crops"
+  debug_dir.mkdir(parents=True, exist_ok=True)
+  clean_pref = os.path.splitext(fname)[0]
+  cv2.imwrite(str(debug_dir / f"tablet_{clean_pref}_FULL.jpg"), img)
+
   h_img, w_img = img.shape[:2]
   pil_dict = {}
   for key, (x1_r, y1_r, x2_r, y2_r) in TABLET_ZONES.items():
@@ -185,6 +203,8 @@ def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
         int(h_img * y1_r) : int(h_img * y2_r),
         int(w_img * x1_r) : int(w_img * x2_r),
     ]
+    if crop.size > 0:
+      cv2.imwrite(str(debug_dir / f"tablet_{clean_pref}_{key}.jpg"), crop)
     pil_img = _prepare_tablet_cell_pil(crop)
     if pil_img is not None:
       pil_dict[key] = pil_img
@@ -223,34 +243,31 @@ def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
   is_sv_mode, aspheric_checked = _check_aspheric_checkbox(img, ocr_words)
 
   ranges = {
-      "far_pd_right": (20.0, 45.0, False),
-      "far_pd_left": (20.0, 45.0, False),
-      "far_pd_bino": (45.0, 80.0, False),
-      "far_fh_right": (10.0, 40.0, False),
-      "far_fh_left": (10.0, 40.0, False),
-      "mid_pd_right": (20.0, 45.0, False),
-      "mid_pd_left": (20.0, 45.0, False),
-      "mid_fh_right": (10.0, 40.0, False),
-      "mid_fh_left": (10.0, 40.0, False),
-      "near_pd_right": (20.0, 45.0, False),
-      "near_pd_left": (20.0, 45.0, False),
-      "near_fh_right": (10.0, 40.0, False),
-      "near_fh_left": (10.0, 40.0, False),
-      "near_inset_right": (0.0, 10.0, False),
-      "near_inset_left": (0.0, 10.0, False),
-      "reading_dist": (25.0, 60.0, False),
-      "frame_a": (35.0, 70.0, False),
-      "frame_b": (20.0, 60.0, False),
-      "frame_dbl": (10.0, 30.0, False),
-      "frame_facet": (0.0, 1.5, False),
-      "panto_angle": (0.0, 20.0, False),
-      "vertex_dist": (10.0, 20.0, True),
-      "wrap_angle": (0.0, 10.0, False),
+      "far_pd_right": (20.0, 45.0, False, False),
+      "far_pd_left": (20.0, 45.0, False, False),
+      "far_pd_bino": (45.0, 80.0, False, False),
+      "far_fh_right": (10.0, 40.0, False, False),
+      "far_fh_left": (10.0, 40.0, False, False),
+      "mid_fh_right": (10.0, 40.0, False, False),
+      "mid_fh_left": (10.0, 40.0, False, False),
+      "near_pd_right": (20.0, 45.0, False, False),
+      "near_pd_left": (20.0, 45.0, False, False),
+      "near_inset_right": (0.0, 10.0, False, False),
+      "near_inset_left": (0.0, 10.0, False, False),
+      "reading_dist": (25.0, 60.0, False, False),
+      "frame_a": (35.0, 70.0, False, False),
+      "frame_b": (20.0, 60.0, False, False),
+      "frame_dbl": (10.0, 30.0, False, False),
+      "panto_angle": (0.0, 20.0, False, True),
+      "vertex_dist": (10.0, 20.0, True, False),
+      "wrap_angle": (0.0, 10.0, False, True),
   }
 
   parsed_vals = {}
-  for k, (lo, hi, is_int) in ranges.items():
-    parsed_vals[k] = _parse_tablet_float(ocr_res.get(k, ""), lo, hi, is_int=is_int)
+  for k, (lo, hi, is_int, has_deg) in ranges.items():
+    parsed_vals[k] = _parse_tablet_float(
+        ocr_res.get(k, ""), lo, hi, is_int=is_int, has_degree=has_deg
+    )
 
   return {
       "file": fname,

@@ -1,6 +1,9 @@
-from blank_geometry_scanner import align_and_validate_blank, is_similar, run_ocr
-from config_loader import DUMPS_DIR, IMAGES_DIR, TABLET_EXAMPLES_DIR, ensure_dirs
-from handwriting_ocr import run_parseq_batch
+from blank_geometry_scanner import (
+    align_and_validate_blank, is_similar, run_ocr
+)
+from config_loader import (
+    DUMPS_DIR, IMAGES_DIR, TABLET_EXAMPLES_DIR, ensure_dirs
+)
 import json
 import os
 import re
@@ -111,8 +114,8 @@ def load_tablet_templates():
   return templates
 
 
-def _prepare_tablet_cell_pil(crop_bgr):
-  """Готовит вырезанную серую плашку планшета для PARSeq."""
+def _prepare_tablet_cell_gray(crop_bgr):
+  """Готовит вырезанную серую плашку планшета для печатного OCR (увеличение 2.5x, чистый контраст)."""
   gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
   h, w = gray.shape
   px = max(2, int(w * 0.08))
@@ -125,46 +128,55 @@ def _prepare_tablet_cell_pil(crop_bgr):
     return None
 
   p_low = float(np.percentile(gray, 2))
-  p_high = float(np.percentile(gray, 75))
+  p_high = float(np.percentile(gray, 82))
   if p_high - p_low < 15:
     return None
 
   norm = np.clip((gray.astype(np.float32) - p_low) * 255.0 / (p_high - p_low), 0, 255).astype(np.uint8)
-  norm = cv2.erode(norm, np.ones((2, 2), np.uint8), iterations=1)
-  padded = cv2.copyMakeBorder(
-      norm, 10, 10, 14, 14, cv2.BORDER_CONSTANT, value=255
-  )
-  rgb = cv2.cvtColor(padded, cv2.COLOR_GRAY2RGB)
-  return Image.fromarray(rgb)
+  enlarged = cv2.resize(norm, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+  padded = cv2.copyMakeBorder(enlarged, 12, 12, 24, 24, cv2.BORDER_CONSTANT, value=255)
+  return padded
+
 
 def _parse_tablet_float(raw_txt, min_v, max_v, is_int=False, has_degree=False):
   if not raw_txt:
     return None
   cleaned = raw_txt.replace(",", ".").replace("°", "").strip()
   if has_degree:
-    cleaned = re.sub(r"[oOcC*]+$", "", cleaned)
-  m = re.search(r"(\d+(?:\.\d+)?)", cleaned)
-  if not m:
-    return None
-  try:
-    val = float(m.group(1))
-  except ValueError:
+    re.sub(r"[a-zA-Z*]+$", "", cleaned)
+
+  # Находим все числа в строке (на случай дубля вроде "31.31.0.11")
+  matches = re.findall(r"\d+(?:\.\d+)?", cleaned)
+  if not matches:
     return None
 
-  # Если символ градуса '°' распознался как цифра в конце
-  if has_degree and val > max_v:
-    s_int = str(int(round(val)))
-    if len(s_int) >= 2:
-      alt_deg = float(s_int[:-1])
-      if min_v <= alt_deg <= max_v:
-        val = alt_deg
+  candidates = []
+  for m_str in matches:
+    try:
+      val = float(m_str)
+    except ValueError:
+      continue
 
-  if val > max_v and (val / 10.0) <= max_v and (val / 10.0) >= min_v:
-    val = round(val / 10.0, 1)
+    if val > max_v and (val / 10.0) <= max_v and (val / 10.0) >= min_v:
+      val = round(val / 10.0, 1)
+    elif has_degree and val > max_v:
+      s_int = str(int(round(val)))
+      if len(s_int) >= 2:
+        alt_deg = float(s_int[:-1])
+        if min_v <= alt_deg <= max_v:
+          val = alt_deg
 
-  if min_v <= val <= max_v:
-    return int(round(val)) if is_int else val
-  return None
+    if min_v <= val <= max_v:
+      candidates.append(int(round(val)) if is_int else val)
+
+  if not candidates:
+    return None
+
+  # Предпочитаем значения, кратные шагу 0.5 (стандарт планшета HOYA)
+  for c in candidates:
+    if abs((c * 10) % 5) < 0.01:
+      return c
+  return candidates[0]
 
 
 def _check_aspheric_checkbox(img_bgr, ocr_words):
@@ -186,6 +198,7 @@ def _check_aspheric_checkbox(img_bgr, ocr_words):
   is_checked = mean_brightness < 155.0
   return True, is_checked
 
+
 def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
   img = cv2.imread(aligned_path)
   if img is None:
@@ -197,7 +210,7 @@ def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
   cv2.imwrite(str(debug_dir / f"tablet_{clean_pref}_FULL.jpg"), img)
 
   h_img, w_img = img.shape[:2]
-  pil_dict = {}
+  prepared_strips = []
   for key, (x1_r, y1_r, x2_r, y2_r) in TABLET_ZONES.items():
     crop = img[
         int(h_img * y1_r) : int(h_img * y2_r),
@@ -205,11 +218,41 @@ def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
     ]
     if crop.size > 0:
       cv2.imwrite(str(debug_dir / f"tablet_{clean_pref}_{key}.jpg"), crop)
-    pil_img = _prepare_tablet_cell_pil(crop)
-    if pil_img is not None:
-      pil_dict[key] = pil_img
+    strip = _prepare_tablet_cell_gray(crop)
+    if strip is not None:
+      prepared_strips.append((key, strip))
 
-  ocr_res = run_parseq_batch(pil_dict) or {}
+  # Склеиваем все непустые ячейки в единый вертикальный лист для одного быстрого прохода печатного OCR
+  ocr_res = {}
+  if prepared_strips:
+    max_w = max(s.shape[1] for _, s in prepared_strips)
+    gap = 24
+    total_h = sum(s.shape[0] + gap for _, s in prepared_strips) + gap
+    sheet = np.full((total_h, max_w + 40), 255, dtype=np.uint8)
+
+    y_cursor = gap
+    y_ranges = []
+    for key, strip in prepared_strips:
+      sh, sw = strip.shape
+      sheet[y_cursor : y_cursor + sh, 20 : 20 + sw] = strip
+      y_ranges.append((key, y_cursor, y_cursor + sh))
+      y_cursor += sh + gap
+
+    fd, tmp_sheet = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    try:
+      cv2.imwrite(tmp_sheet, sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+      sheet_words = run_ocr(tmp_sheet)
+      for key, y1, y2 in y_ranges:
+        matched = [
+            w for w in sheet_words
+            if y1 - 6 <= ((w["y1"] + w["y2"]) / 2.0) <= y2 + 6
+        ]
+        matched.sort(key=lambda item: item["x1"])
+        ocr_res[key] = " ".join([w["text"] for w in matched]).strip()
+    finally:
+      if os.path.exists(tmp_sheet):
+        os.remove(tmp_sheet)
 
   # Поле «Тип» (Металл / Ацетат / Без ободка)
   tx1, ty1, tx2, ty2 = TABLET_TYPE_ZONE
@@ -277,6 +320,7 @@ def _extract_single_tablet_photo(aligned_path, fname, ocr_words):
       "values": parsed_vals,
       "raw_ocr": ocr_res,
   }
+
 
 def analyze_tablet_images():
   """Находит ВСЕ скриншоты/фото разметки с планшета в downloaded_images и извлекает параметры."""

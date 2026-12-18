@@ -1,6 +1,8 @@
-from config_loader import DUMPS_DIR, EXAMPLES_DIR, IMAGES_DIR, ensure_dirs, get_rules_config
+from config_loader import (
+  DUMPS_DIR, EXAMPLES_DIR, IMAGES_DIR, RULES_CONFIG_PATH, 
+  ensure_dirs, get_rules_config 
+)
 from difflib import SequenceMatcher
-from handwriting_ocr import fix_ocr_number
 import json
 import os
 import re
@@ -443,6 +445,10 @@ def load_template_features():
     st = os.stat(os.path.join(EXAMPLES_DIR, fname))
     latest_mtime = max(latest_mtime, st.st_mtime)
     sig_parts.append(f"{fname}:{st.st_size}:{int(st.st_mtime)}")
+
+  if RULES_CONFIG_PATH.exists():
+    rst = os.stat(RULES_CONFIG_PATH)
+    sig_parts.append(f"rules:{rst.st_size}:{int(rst.st_mtime)}")
 
   date_tag = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m")
   cache_file = DUMPS_DIR / f"templates_cache_{date_tag}.json"

@@ -325,7 +325,8 @@ def check_single_order(b_settings):
     )
     print(
         f"  Посадка:  Пантоскоп={tv.get('panto_angle') if tv.get('panto_angle') is not None else '—'}° | "
-        f"Вертекс={tv.get('vertex_dist') or '—'} | Угол опр.={tv.get('wrap_angle') if tv.get('wrap_angle') is not None else '—'}°"
+        f"Вертекс={tv.get('vertex_dist') or '—'} | Угол опр.={tv.get('wrap_angle') if tv.get('wrap_angle') is not None else '—'}° | "
+        f"Чтение={tv.get('reading_dist') or '—'} см"
     )
 
 
@@ -340,7 +341,28 @@ def check_single_order(b_settings):
   print(
       f"\n{BOLD}{GREEN}--- 3. УСПЕШНЫЕ ПРОВЕРКИ ({len(passed)} шт.) ---{RESET}"
   )
+  prev_group = 0
   for ok in passed:
+    ok_low = ok.lower()
+    if any(k in ok_low for k in (
+      "дубликат", "номер заказа", "mets", "контуру", "полировка"
+    )):
+      grp = 1
+    elif any(k in ok_low for k in (
+      "аддидац", "pd", "установочная высота", "модель оправы", "оправы", 
+      "толщина", "запас сверху", "тип линз", "индекс линзы совпадает"
+    )):
+      grp = 2
+    elif any(k in ok_low for k in (
+      "на бланке", "бумажн", "фотохром", "цвет", "итоговая сумма", 
+      "сумма товаров", "таблицы рецепта"
+    )):
+      grp = 3
+    else:
+      grp = 4
+    if prev_group and grp != prev_group:
+      print()
+    prev_group = grp
     print(f"  {GREEN}[OK] {ok}{RESET}")
 
   print("\n" + "=" * 70)

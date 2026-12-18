@@ -753,6 +753,13 @@ def run_all_validations(structured_data, blank_data, tablet_data=None):
               f" «{b_sign}» (OCR: {cell.get('raw')}), а в PDF — {p_val}!"
           )
         elif isinstance(b_val, (int, float)) and isinstance(p_val, (int, float)):
+          # Если это аддидация и в PDF оба глаза одинаковы, а на бланке хотя бы один глаз совпал — ошибки нет
+          if col_code == "ADD" and add_rl.get("Right") == add_rl.get("Left"):
+            r_add_cands = rx_table.get("Right", {}).get("ADD", {}).get("candidates") or []
+            l_add_cands = rx_table.get("Left", {}).get("ADD", {}).get("candidates") or []
+            if any(_nums_close(cv, p_val, tol=tol) for cv in (r_add_cands + l_add_cands)):
+              continue
+
           cands = cell.get("candidates") or [b_val]
           if not any(_nums_close(cv, p_val, tol=tol) for cv in cands):
             rx_diffs.append(
@@ -964,6 +971,24 @@ def run_all_validations(structured_data, blank_data, tablet_data=None):
             )
           else:
             m_passed.append(f"Угол изгиба оправы совпадает ({pdf_wrap}°).")
+            
+      t_read = tv.get("reading_dist")
+      p_read_str = str(
+          p_gen.get("Расстояние для чтения")
+          or p_gen.get("Рабочее расстояние")
+          or ""
+      ).replace(",", ".")
+      m_read = re.search(r"(\d+(?:\.\d+)?)", p_read_str)
+      pdf_read = float(m_read.group(1)) if m_read else None
+
+      if isinstance(t_read, (int, float)) and pdf_read is not None:
+        if not _nums_close(t_read, pdf_read, tol=1.5):
+          m_warnings.append(
+              f"Расстояние чтения на планшете ({t_read} см) отличается от PDF ({pdf_read} см)."
+          )
+        else:
+          m_passed.append(f"Расстояние чтения совпадает ({pdf_read} см).")
+
 
       score_penalty = len(m_errors) * 10 + len(m_warnings) * 2 - len(m_passed)
       if best_eval is None or score_penalty < best_eval["penalty"]:

@@ -255,6 +255,15 @@ def parse_rx_cell_text(raw_text, col_name):
       if 100 <= int_ax <= 180 and int_ax % 10 == 0:
         raw_variants.append(float(int_ax // 10))
 
+  # Если вертикальная рамка таблицы приклеилась как '1' спереди (напр. "11,25" -> 1.25)
+  if col_name in ("SPH", "CYL"):
+    for v in list(raw_variants):
+      if 10.0 <= abs(v) <= 25.0:
+        sign_mult = -1.0 if v < 0 else 1.0
+        stripped_one = round(sign_mult * (abs(v) - 10.0), 2)
+        if stripped_one > 0:
+          raw_variants.append(stripped_one)
+
   # Для CYL в оптике чаще знак минус, если знак не распознался — добавляем отрицательный вариант
   if col_name == "CYL" and sign is None:
     raw_variants.extend([-abs(v) for v in list(raw_variants) if v > 0])

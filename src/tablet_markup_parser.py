@@ -151,7 +151,7 @@ def _parse_tablet_float(raw_txt, min_v, max_v, is_int=False, has_degree=False):
   except ValueError:
     return None
 
-  # Если символ градуса '°' распознался как цифра в конце (напр. 3° -> 30 или 39, 14° -> 140)
+  # Если символ градуса '°' распознался как цифра в конце
   if has_degree and val > max_v:
     s_int = str(int(round(val)))
     if len(s_int) >= 2:

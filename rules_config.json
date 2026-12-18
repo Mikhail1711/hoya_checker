@@ -1,0 +1,207 @@
+{
+  "bitrix_field_aliases": {
+    "glasses_type": ["тип очков"],
+    "lens_type": ["тип линз"],
+    "package": ["пакет"],
+    "hoya_order_num": ["hoya", "ilog", "номер заказа"],
+    "total_amount": ["сумма и валюта", "сумма"]
+  },
+  "bitrix_useful_field_hints": [
+    "заголовок",
+    "стадия",
+    "название",
+    "тип очков",
+    "тип линз",
+    "пакет",
+    "тт",
+    "hoya",
+    "ilog",
+    "тип сделки",
+    "скидка",
+    "комментар"
+  ],
+  "bitrix_selectors": {
+    "side_panel_iframe": "iframe.side-panel-iframe",
+    "stream_section": ".crm-entity-stream-section",
+    "attach_image": "img[id^=\"disk-attach-image-\"]",
+    "content_block": ".ui-entity-editor-content-block",
+    "block_title": ".ui-entity-editor-block-title",
+    "page_title": "#pagetitle"
+  },
+  "pdf_rl_aliases": {
+    "sphere": ["сфера"],
+    "cylinder": ["цилиндр"],
+    "axis": ["ось"],
+    "addition": ["аддидация"],
+    "lens": ["линза"],
+    "edge_thickness": ["минимальная толщина по краю", "толщина по краю"],
+    "coating": ["покрытие"],
+    "filter_color": ["ф/х", "поляриз", "фильтр", "окрашивание"],
+    "pd": ["pd"],
+    "fitting_height": ["установочная высота"],
+    "frame_height_b": ["b"]
+  },
+  "pricing": {
+    "frame_rimless_price": 19200,
+    "frame_acetat_addon": 2000,
+    "frame_certificate_pay": 2000,
+    "index_174_progressive_addon": 18000,
+    "index_174_other_addon": 9000,
+    "options_surcharges": {
+      "sun pro": 19000,
+      "sensity": 0,
+      "blue control": 0,
+      "bluecontrol": 0,
+      "drive": 0,
+      "вождения": 0
+    }
+  },
+  "lens_mapping": [
+    {
+      "category_key": "progressive",
+      "paper_name": "Прогрессивные линзы",
+      "bitrix_keywords": ["прогрессив", " p ", " p/"],
+      "pdf_keywords": ["hoyalux", "hoyolux", "id ", "myself", "mystyle", 
+        "balansis", "lifestyle", "amplitude", "progress"]
+    },
+    {
+      "category_key": "single_vision",
+      "paper_name": "Однофокальные линзы",
+      "bitrix_keywords": ["однофокальн", " sv "],
+      "pdf_keywords": ["hilux", "nulux", "myosmart", "sync"]
+    },
+    {
+      "category_key": "office",
+      "paper_name": "Офисные линзы",
+      "bitrix_keywords": ["офисн", "workstyle", "tack", "supereader"],
+      "pdf_keywords": ["workstyle", "tack", "supereader", "lecture"]
+    },
+    {
+      "category_key": "accommodation",
+      "paper_name": "С поддержкой аккомодации",
+      "bitrix_keywords": ["аккомодац", "sync"],
+      "pdf_keywords": ["sync"]
+    }
+  ],
+  "package_mapping": [
+    {
+      "paper_tier": "ЛЮКС",
+      "bitrix_keywords": ["люкс"],
+      "pdf_keywords": ["myself", "mystyle", "id ", "nulux identity"]
+    },
+    {
+      "paper_tier": "ПРЕМИУМ",
+      "bitrix_keywords": ["премиум"],
+      "pdf_keywords": ["balansis", "lifestyle", "nulux"]
+    },
+    {
+      "paper_tier": "БИЗНЕС",
+      "bitrix_keywords": ["бизнес"],
+      "pdf_keywords": ["amplitude", "hilux"]
+    }
+  ],
+  "coating_and_color_keywords": {
+    "blue_control": ["blue control", "bluecontrol", "hvll bc", "full control", 
+      "блю контрол", "блюконтрол"],
+    "drive": ["drive", "для вождения", "драйв"],
+    "photochromic": ["фотохром", "sensity", "dark", "shine", "sun pro", "sunpro"],
+    "polarized": ["поляриз", "polarized"],
+    "tinted": ["солнцезащит", "окрашивание", "градиент", "зеркало", 
+    "25/0", "50/0", "75/0", "85%", "75%", "50%", "25%", "15%"]
+  },
+  "hoya_color_vocab": ["Sensity", "Sensity 2", "Dark", "Dark 2", "Shine", "Grey", 
+    "Brown", "Green", "Blue", "Silver", "Copper", "Sun Pro", "Polarized", 
+    "25/0", "50/0", "75/0", "85%", "75%", "50%", "25%", "15%"
+  ],
+  "bitrix_junk_markers": [
+    "BX.message",
+    "BX.LazyLoad",
+    "Показать полностью",
+    "ЗаметкаЗакрепить",
+    "ЗадачаДелоСообщение",
+    "Редактировать"
+  ],
+  "blank_phrases": [
+    "однофокальные линзы",
+    "прогрессивные линзы",
+    "офисные линзы",
+    "с поддержкой аккомодации",
+    "дополнительные покрытия",
+    "blue control",
+    "для вождения",
+    "солнцезащитные",
+    "фотохром",
+    "поляризация",
+    "монолит",
+    "градиент",
+    "зеркало",
+    "самовывоз",
+    "доставка курьером",
+    "сумма к оплате"
+  ],
+  "valid_small_hints": [
+    "blue",
+    "control",
+    "вождения",
+    "солнцезащитные",
+    "sun",
+    "pro",
+    "фотохром",
+    "поляризация",
+    "монолит",
+    "градиент",
+    "зеркало",
+    "цвет"
+  ],
+  "small_options_map": [
+    {"x_r": 0.0565, "y_r": 0.6905, "option": "Blue Control", "price": 4000},
+    {"x_r": 0.0565, "y_r": 0.7160, "option": "Для вождения", "price": 7000},
+    {"x_r": 0.2895, "y_r": 0.6905, "option": "СОЛНЦЕЗАЩИТНЫЕ", "price": 5000},
+    {"x_r": 0.2895, "y_r": 0.7160, "option": "СОЛНЦЕЗАЩИТНЫЕ -> SUN Pro", "price": 8000},
+    {"x_r": 0.5535, "y_r": 0.6905, "option": "ФОТОХРОМ", "price": 16000},
+    {"x_r": 0.5535, "y_r": 0.7160, "option": "ФОТОХРОМ -> SUN Pro", "price": 19000},
+    {"x_r": 0.7585, "y_r": 0.6905, "option": "ПОЛЯРИЗАЦИЯ", "price": 7000},
+    {"x_r": 0.7585, "y_r": 0.7160, "option": "ПОЛЯРИЗАЦИЯ -> SUN Pro", "price": 10000},
+    {"x_r": 0.0565, "y_r": 0.7905, "option": "МОНОЛИТ", "price": 5000},
+    {"x_r": 0.1690, "y_r": 0.7905, "option": "ГРАДИЕНТ", "price": 5000},
+    {"x_r": 0.2845, "y_r": 0.7905, "option": "ЗЕРКАЛО", "price": 16000}
+  ],
+  "large_lenses_map": {
+    "example_15.png": [
+      {"x_r": 0.3146, "y_r": 0.2833, "category": "Офисные линзы", "tier": "ЛЮКС", "index": "1.74", "price": 49800},
+      {"x_r": 0.3146, "y_r": 0.3305, "category": "Офисные линзы", "tier": "ЛЮКС", "index": "1.67", "price": 45800},
+      {"x_r": 0.3146, "y_r": 0.3753, "category": "Офисные линзы", "tier": "ЛЮКС", "index": "1.6", "price": 40800},
+      {"x_r": 0.3146, "y_r": 0.5061, "category": "С поддержкой аккомодации", "tier": "ЛЮКС", "index": "1.74", "price": 39800},
+      {"x_r": 0.3146, "y_r": 0.5533, "category": "С поддержкой аккомодации", "tier": "ЛЮКС", "index": "1.67", "price": 30800},
+      {"x_r": 0.3146, "y_r": 0.5981, "category": "С поддержкой аккомодации", "tier": "ЛЮКС", "index": "1.6", "price": 25800},
+      {"x_r": 0.6184, "y_r": 0.2833, "category": "Офисные линзы", "tier": "ПРЕМИУМ", "index": "1.74", "price": 40800},
+      {"x_r": 0.6184, "y_r": 0.3305, "category": "Офисные линзы", "tier": "ПРЕМИУМ", "index": "1.67", "price": 36800},
+      {"x_r": 0.6184, "y_r": 0.3753, "category": "Офисные линзы", "tier": "ПРЕМИУМ", "index": "1.6", "price": 31800},
+      {"x_r": 0.6184, "y_r": 0.5061, "category": "С поддержкой аккомодации", "tier": "ПРЕМИУМ", "index": "1.74", "price": 29800},
+      {"x_r": 0.6184, "y_r": 0.5533, "category": "С поддержкой аккомодации", "tier": "ПРЕМИУМ", "index": "1.67", "price": 25800},
+      {"x_r": 0.6184, "y_r": 0.5993, "category": "С поддержкой аккомодации", "tier": "ПРЕМИУМ", "index": "1.6", "price": 20800},
+      {"x_r": 0.9222, "y_r": 0.2833, "category": "Офисные линзы", "tier": "БИЗНЕС", "index": "1.74", "price": 33800},
+      {"x_r": 0.9222, "y_r": 0.3305, "category": "Офисные линзы", "tier": "БИЗНЕС", "index": "1.67", "price": 29800},
+      {"x_r": 0.9222, "y_r": 0.3777, "category": "Офисные линзы", "tier": "БИЗНЕС", "index": "1.6", "price": 24800}
+    ],
+    "example_17.png": [
+      {"x_r": 0.3152, "y_r": 0.2780, "category": "Однофокальные линзы", "tier": "ЛЮКС", "index": "1.74", "price": 37800},
+      {"x_r": 0.3152, "y_r": 0.3249, "category": "Однофокальные линзы", "tier": "ЛЮКС", "index": "1.67", "price": 33800},
+      {"x_r": 0.3152, "y_r": 0.3707, "category": "Однофокальные линзы", "tier": "ЛЮКС", "index": "1.6", "price": 28800},
+      {"x_r": 0.3152, "y_r": 0.5000, "category": "Прогрессивные линзы", "tier": "ЛЮКС", "index": "1.74", "price": 82800},
+      {"x_r": 0.3152, "y_r": 0.5469, "category": "Прогрессивные линзы", "tier": "ЛЮКС", "index": "1.67", "price": 69800},
+      {"x_r": 0.3152, "y_r": 0.5927, "category": "Прогрессивные линзы", "tier": "ЛЮКС", "index": "1.6", "price": 64800},
+      {"x_r": 0.6247, "y_r": 0.2780, "category": "Однофокальные линзы", "tier": "ПРЕМИУМ", "index": "1.74", "price": 29800},
+      {"x_r": 0.6247, "y_r": 0.3249, "category": "Однофокальные линзы", "tier": "ПРЕМИУМ", "index": "1.67", "price": 25800},
+      {"x_r": 0.6247, "y_r": 0.3707, "category": "Однофокальные линзы", "tier": "ПРЕМИУМ", "index": "1.6", "price": 20800},
+      {"x_r": 0.6247, "y_r": 0.5000, "category": "Прогрессивные линзы", "tier": "ПРЕМИУМ", "index": "1.74", "price": 61800},
+      {"x_r": 0.6247, "y_r": 0.5469, "category": "Прогрессивные линзы", "tier": "ПРЕМИУМ", "index": "1.67", "price": 48800},
+      {"x_r": 0.6247, "y_r": 0.5927, "category": "Прогрессивные линзы", "tier": "ПРЕМИУМ", "index": "1.6", "price": 43800},
+      {"x_r": 0.9330, "y_r": 0.2780, "category": "Однофокальные линзы", "tier": "БИЗНЕС", "index": "1.67", "price": 20800},
+      {"x_r": 0.9330, "y_r": 0.3249, "category": "Однофокальные линзы", "tier": "БИЗНЕС", "index": "1.6", "price": 15800},
+      {"x_r": 0.9330, "y_r": 0.5000, "category": "Прогрессивные линзы", "tier": "БИЗНЕС", "index": "1.74", "price": 53800},
+      {"x_r": 0.9330, "y_r": 0.5469, "category": "Прогрессивные линзы", "tier": "БИЗНЕС", "index": "1.67", "price": 40800},
+      {"x_r": 0.9330, "y_r": 0.5938, "category": "Прогрессивные линзы", "tier": "БИЗНЕС", "index": "1.6", "price": 35800}
+    ]
+  }
+}
